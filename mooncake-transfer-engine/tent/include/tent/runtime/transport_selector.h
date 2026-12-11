@@ -72,14 +72,14 @@ class Transport;
  * @brief Selection context for a single request
  */
 struct SelectionContext {
-    SegmentType segment_type;       // File or Memory
-    bool same_machine;              // Local or remote
-    MemoryType local_memory_type;   // CPU, CUDA, etc.
-    MemoryType remote_memory_type;  // CPU, CUDA, etc. (for remote)
+    SegmentType segment_type{SegmentType::Memory};  // File or Memory
+    bool same_machine{false};                       // Local or remote
+    MemoryType local_memory_type{MTYPE_UNKNOWN};    // CPU, CUDA, etc.
+    MemoryType remote_memory_type{MTYPE_UNKNOWN};   // CPU, CUDA, etc. (for remote)
     const std::vector<TransportType>*
-        buffer_transports;  // Pointer to transports in buffer
-    size_t transfer_size;   // Transfer size in bytes
-    int priority_level;     // Request priority level (lower = more urgent)
+        buffer_transports{nullptr};  // Pointer to transports in buffer
+    size_t transfer_size{0};         // Transfer size in bytes
+    int priority_level{0};           // Request priority level (lower = more urgent)
     std::optional<std::string>
         policy_name;  // Optional: bind to specific policy by name
     IntentType intent_type{

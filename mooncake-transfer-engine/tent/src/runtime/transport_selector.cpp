@@ -503,8 +503,8 @@ bool TransportSelector::isTransportAvailable(
     // The IPC route copies the original buffers; only the network leg of a
     // staged request runs on host stage buffers.
     if (context.host_staging && !xpu_ipc && !mlu_ipc) {
-        return (type == RDMA || type == FABRIC || type == TCP ||
-                type == HP_TCP) &&
+        return (type == UBMEM || type == RDMA || type == FABRIC ||
+                type == TCP || type == HP_TCP) &&
                caps.dram_to_dram;
     }
 

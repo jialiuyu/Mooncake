@@ -23,6 +23,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -115,6 +116,15 @@ struct TaskInfo {
     // attempt, so a task that recovers and later fails at poll still
     // attributes its root cause to submit.
     int8_t failure_stage{-1};
+    // ProcessUserAddrGuard in-flight non-UBMEM I/O tokens (USE_UBMEM only)
+    // for request.source and, for LOCAL_SEGMENT_ID targets, target_offset.
+    // Acquired right before a physical non-UBMEM transport submission and
+    // released when that physical attempt finishes (submit failure, failover,
+    // terminal status) or when the owning batch is reclaimed after
+    // freeSubBatch(). Owned only by the physical task: copies start at 0 and
+    // copy-assignment keeps the destination's own tokens; moves transfer them.
+    uint64_t io_guard_src_token{0};
+    uint64_t io_guard_dst_token{0};
 
     TaskInfo() = default;
 
@@ -177,7 +187,11 @@ struct TaskInfo {
           logical_observability_active(other.logical_observability_active),
           attempt_observability_active(other.attempt_observability_active),
 #endif
-          failure_stage(other.failure_stage) {
+          failure_stage(other.failure_stage),
+          io_guard_src_token(other.io_guard_src_token),
+          io_guard_dst_token(other.io_guard_dst_token) {
+        other.io_guard_src_token = 0;
+        other.io_guard_dst_token = 0;
     }
 
     TaskInfo& operator=(const TaskInfo& other) {
@@ -248,6 +262,12 @@ struct TaskInfo {
             attempt_observability_active = other.attempt_observability_active;
 #endif
             failure_stage = other.failure_stage;
+            if (io_guard_src_token == 0 && io_guard_dst_token == 0) {
+                io_guard_src_token = other.io_guard_src_token;
+                io_guard_dst_token = other.io_guard_dst_token;
+                other.io_guard_src_token = 0;
+                other.io_guard_dst_token = 0;
+            }
         }
         return *this;
     }
@@ -645,6 +665,20 @@ class TransferEngineImpl {
     void finishTransportAttempt(TaskInfo& task, TransferStatusEnum status,
                                 std::chrono::steady_clock::time_point end_time);
 
+    // Acquires ProcessUserAddrGuard in-flight I/O tokens for a physical
+    // non-UBMEM submission of `task` on `type`. Returns a non-OK status (and
+    // holds no token) when an overlapping obmm_export_useraddr interval exists,
+    // so the caller must fail the submission before touching the transport.
+    // No-op (OK) for UBMEM, derived aliases, or builds without USE_UBMEM.
+    Status acquireTaskIoGuardTokens(TaskInfo& task, TransportType type);
+
+    // Releases any in-flight I/O tokens held by `task` (idempotent).
+    void releaseTaskIoGuardTokens(TaskInfo& task);
+
+    // Releases in-flight I/O tokens of every task in `batch`; call only after
+    // freeSubBatch() returned for all transports of the batch.
+    void releaseBatchIoGuardTokens(Batch* batch);
+
    private:
     struct AllocatedMemory {
         void* addr;
@@ -791,6 +825,35 @@ class TransferEngineImpl {
     // fast path cannot free inline (tasks still in flight, runtime refs,
     // or runtime queue enabled).
     std::vector<Batch*> batch_freelist_;
+#ifdef USE_UBMEM
+    // Process-wide non-UBMEM registration guard owner ID and active token map
+    // (coordinated through ubmem::ProcessUserAddrGuard so multiple engines in
+    // one process share the same obmm_export_useraddr exclusivity lifecycle).
+    std::atomic<uint64_t> ubmem_guard_owner_id_{0};
+    // One non-UBMEM registration token per (transport, addr, length) that the
+    // transport actually holds. A token is released only after that
+    // transport's removeMemoryBuffer() succeeded; failed deregistrations keep
+    // the interval isolated for the lifetime of the process.
+    struct NonUbmemRegToken {
+        TransportType type{UNSPEC};
+        uint64_t length{0};
+        uint64_t token{0};
+    };
+    struct FailedRegistration {
+        TransportType type{};
+        BufferDesc desc;
+        uint64_t token{};
+        bool cleaning{};
+    };
+    std::vector<FailedRegistration> failed_registrations_;
+    Status retryRegistrationRollbacks(uint64_t addr, size_t length);
+    std::mutex ubmem_non_ubmem_tokens_mu_;
+    std::unordered_map<uint64_t, std::vector<NonUbmemRegToken>>
+        ubmem_non_ubmem_tokens_;
+    uint64_t ensureUbmemGuardOwnerId();
+    void releaseNonUbmemRegTokens(uint64_t addr, uint64_t length,
+                                  TransportType type);
+#endif
 };
 }  // namespace tent
 }  // namespace mooncake

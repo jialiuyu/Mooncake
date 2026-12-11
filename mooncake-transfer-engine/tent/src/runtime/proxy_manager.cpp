@@ -231,13 +231,32 @@ Status ProxyManager::deconstruct() {
 BatchID ProxyManager::submitCrossStage(const Request& request,
                                        uint64_t local_stage_buffer,
                                        uint64_t remote_stage_buffer,
-                                       uint64_t chunk_length) {
+                                       uint64_t chunk_length,
+                                       TransportType cross_transport) {
     Request inter_stage;
     inter_stage.opcode = request.opcode;
     inter_stage.source = (void*)local_stage_buffer;
     inter_stage.length = chunk_length;
     inter_stage.target_id = request.target_id;
     inter_stage.target_offset = remote_stage_buffer;
+    // The cross stage is selected by the same policy as the outer request;
+    // dropping these would fall back to the default policy and may reject a
+    // transport (e.g. UBMEM) that the caller's named policy authorizes.
+    inter_stage.policy_name = request.policy_name;
+    inter_stage.intent_type = request.intent_type;
+    inter_stage.priority = request.priority;
+    if (request.target_id != LOCAL_SEGMENT_ID) {
+        const bool is_cross_host_xport =
+            (cross_transport == UBMEM || cross_transport == RDMA ||
+             cross_transport == UB || cross_transport == FABRIC ||
+             cross_transport == TCP || cross_transport == HP_TCP ||
+             cross_transport == MNNVL);
+        if (is_cross_host_xport) {
+            inter_stage.transport_hint = cross_transport;
+        } else if (request.transport_hint != UNSPEC) {
+            inter_stage.transport_hint = request.transport_hint;
+        }
+    }
     auto batch = impl_->allocateBatch(1);
     auto status = impl_->submitStagingTransfer(batch, {inter_stage});
     if (!status.ok()) {
@@ -323,9 +342,11 @@ void ProxyManager::submitRemoteStage(
 Status ProxyManager::waitCrossStage(const Request& request,
                                     uint64_t local_stage_buffer,
                                     uint64_t remote_stage_buffer,
-                                    uint64_t chunk_length) {
+                                    uint64_t chunk_length,
+                                    TransportType cross_transport) {
     auto batch = submitCrossStage(request, local_stage_buffer,
-                                  remote_stage_buffer, chunk_length);
+                                  remote_stage_buffer, chunk_length,
+                                  cross_transport);
     if (!batch) return Status::TooManyRequests("submit cross stage failed");
     return impl_->waitTransferCompletion(batch);
 }
@@ -705,7 +726,8 @@ Status ProxyManager::transferEventLoop(
                     remote_locked.insert(chunk.remote_buf);
                 }
                 chunk.batch = submitCrossStage(request, chunk.local_buf,
-                                               chunk.remote_buf, chunk.length);
+                                               chunk.remote_buf, chunk.length,
+                                               task.native->type);
                 if (!chunk.batch) {
                     chunk.state = StageState::FAILED;
                     event_queue.push(id);
@@ -878,7 +900,8 @@ Status ProxyManager::transferSync(StagingTask& task, StageBufferCache* cache) {
             }
 
             CHECK_STATUS(waitCrossStage(request, local_stage_buffer,
-                                        remote_stage_buffer, chunk_length));
+                                        remote_stage_buffer, chunk_length,
+                                        task.native->type));
 
             if (remote_staging) {
                 CHECK_STATUS(waitRemoteStage(server_addr, request,
@@ -894,7 +917,8 @@ Status ProxyManager::transferSync(StagingTask& task, StageBufferCache* cache) {
             }
 
             CHECK_STATUS(waitCrossStage(request, local_stage_buffer,
-                                        remote_stage_buffer, chunk_length));
+                                        remote_stage_buffer, chunk_length,
+                                        task.native->type));
 
             if (local_staging) {
                 CHECK_STATUS(waitLocalStage(request, local_stage_buffer,

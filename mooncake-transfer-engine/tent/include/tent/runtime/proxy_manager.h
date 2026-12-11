@@ -85,14 +85,16 @@ class ProxyManager {
     BatchID submitCrossStage(const Request& request,
                              uint64_t local_stage_buffer,
                              uint64_t remote_stage_buffer,
-                             uint64_t chunk_length);
+                             uint64_t chunk_length,
+                             TransportType cross_transport = UNSPEC);
 
     BatchID submitLocalStage(const Request& request,
                              uint64_t local_stage_buffer, uint64_t chunk_length,
                              uint64_t offset);
 
     Status waitCrossStage(const Request& request, uint64_t local_stage_buffer,
-                          uint64_t remote_stage_buffer, uint64_t chunk_length);
+                          uint64_t remote_stage_buffer, uint64_t chunk_length,
+                          TransportType cross_transport = UNSPEC);
 
     Status waitLocalStage(const Request& request, uint64_t local_stage_buffer,
                           uint64_t chunk_length, uint64_t offset);

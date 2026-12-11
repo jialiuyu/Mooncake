@@ -25,6 +25,10 @@
 #include "tent/transport/ub/ub_transport.h"
 #endif
 
+#ifdef USE_UBMEM
+#include "tent/transport/ubmem/ubmem_transport.h"
+#endif
+
 #ifdef USE_CUDA
 #include "tent/transport/nvlink/nvlink_transport.h"
 #include "tent/transport/mnnvl/mnnvl_transport.h"
@@ -105,6 +109,12 @@ Status TransferEngineImpl::loadTransports() {
     if (conf_->get("transports/ub/enable", false) &&
         topology_->getNicCount(Topology::NIC_UB)) {
         transport_list_[UB] = std::make_shared<UbTransport>();
+    }
+#endif
+
+#ifdef USE_UBMEM
+    if (conf_->get("transports/ubmem/enable", false)) {
+        transport_list_[UBMEM] = std::make_shared<UbMemTransport>();
     }
 #endif
 

@@ -49,6 +49,10 @@
 #ifdef USE_MLU
 #include "tent/transport/mlu/mlu_transport.h"
 #endif
+#ifdef USE_UBMEM
+#include "tent/transport/ubmem/ubmem_transport.h"
+#include "tent/transport/ubmem/useraddr_guard.h"
+#endif
 
 #ifdef USE_CUDA
 #include "tent/platform/cuda.h"
@@ -688,18 +692,58 @@ Status TransferEngineImpl::deconstruct() {
     // local_segment_tracker_ and metadata_ to be alive.
     staging_proxy_.reset();
 
+#ifdef USE_UBMEM
+    auto rollback_status = retryRegistrationRollbacks(0, 0);
+    if (!rollback_status.ok())
+        LOG(WARNING) << "Registration rollback remains guarded: "
+                     << rollback_status.ToString();
+#endif
     if (local_segment_tracker_) {
         local_segment_tracker_->forEach([&](const BufferDesc& desc) -> Status {
             // Snapshot entries are immutable; transports may scrub fields of
             // their deregistration argument, so hand them a copy.
-            BufferDesc copy = desc;
             for (size_t type = 0; type < kSupportedTransportTypes; ++type) {
-                if (transport_list_[type])
-                    transport_list_[type]->removeMemoryBuffer(copy);
+                if (!transport_list_[type]) continue;
+                BufferDesc copy = desc;
+                auto status = transport_list_[type]->removeMemoryBuffer(copy);
+#ifdef USE_UBMEM
+                // Only a confirmed deregistration ends that transport's hold
+                // on the range; a failed one keeps its guard token.
+                if (status.ok()) {
+                    releaseNonUbmemRegTokens(
+                        desc.addr, desc.length,
+                        static_cast<TransportType>(type));
+                }
+#endif
+                if (!status.ok()) {
+                    LOG(WARNING) << "Transport " << transport_list_[type]->getName()
+                                 << " failed to deregister buffer during "
+                                    "teardown: "
+                                 << status.ToString();
+                }
             }
             return Status::OK();
         });
     }
+#ifdef USE_UBMEM
+    {
+        // Any token still here belongs to a transport whose deregistration
+        // failed (or never confirmed). Keep the ProcessUserAddrGuard interval
+        // isolated for the process lifetime instead of releasing it blindly.
+        std::lock_guard<std::mutex> tlk(ubmem_non_ubmem_tokens_mu_);
+        size_t retained = 0;
+        for (const auto& [addr, vec] : ubmem_non_ubmem_tokens_) {
+            (void)addr;
+            retained += vec.size();
+        }
+        if (retained != 0) {
+            LOG(WARNING) << "Retaining " << retained
+                         << " non-UBMEM useraddr guard token(s) whose "
+                            "transport deregistration did not succeed";
+        }
+        ubmem_non_ubmem_tokens_.clear();
+    }
+#endif
 
     // Free all batches BEFORE destroying transports, so that
     // freeSubBatch() can properly return SubBatch/Slice objects
@@ -720,6 +764,7 @@ Status TransferEngineImpl::deconstruct() {
                 if (!transport || !sub_batch) continue;
                 transport->freeSubBatch(sub_batch);
             }
+            releaseBatchIoGuardTokens(batch);
             Slab<Batch>::Get().deallocate(batch);
         };
         // Registry state is sharded; collect members under each shard.
@@ -819,6 +864,16 @@ Status TransferEngineImpl::openSegment(SegmentID& handle,
 
 Status TransferEngineImpl::closeSegment(SegmentID handle) {
     if (handle == LOCAL_SEGMENT_ID) return Status::OK();
+#ifdef USE_UBMEM
+    // Mark `handle` closing and synchronously unmap + obmm_unimport all OBMM
+    // remote mappings for this peer before closing the segment handle so
+    // concurrent submits cannot establish new imports while closing, and
+    // callers get a deterministic barrier before provider obmm_unexport.
+    auto* ubmem = dynamic_cast<UbMemTransport*>(transport_list_[UBMEM].get());
+    if (ubmem) {
+        CHECK_STATUS(ubmem->closeRemoteSegment(handle));
+    }
+#endif
 #ifdef USE_XPU
     // Unmap the peer XPU buffers imported for this segment (IPC).
     if (auto* xpu = dynamic_cast<XpuTransport*>(transport_list_[XPU].get()))
@@ -828,7 +883,13 @@ Status TransferEngineImpl::closeSegment(SegmentID handle) {
     if (auto* mlu = dynamic_cast<MluTransport*>(transport_list_[MLU].get()))
         mlu->closeRemoteSegment(handle);
 #endif
-    return metadata_->segmentManager().closeRemote(handle);
+    auto close_status = metadata_->segmentManager().closeRemote(handle);
+#ifdef USE_UBMEM
+    if (ubmem) {
+        ubmem->finishCloseRemoteSegment(handle);
+    }
+#endif
+    return close_status;
 }
 
 Status TransferEngineImpl::getSegmentInfo(SegmentID handle, SegmentInfo& info) {
@@ -880,6 +941,8 @@ Status TransferEngineImpl::allocateLocalMemory(void** addr, size_t size,
         if (transport_list_[MNNVL] &&
             transport_list_[MNNVL]->capabilities().dram_to_dram)
             options.type = MNNVL;  // EGM: host memory NVLink peers can address
+        else if (transport_list_[UBMEM])
+            options.type = UBMEM;
         else if (transport_list_[SHM])
             options.type = SHM;
         else if (transport_list_[RDMA])
@@ -933,6 +996,8 @@ Status TransferEngineImpl::allocateLocalMemory(void** addr, size_t size,
         else if (host_location && transport_list_[MNNVL] &&
                  transport_list_[MNNVL]->capabilities().dram_to_dram)
             options.type = MNNVL;  // EGM: host memory NVLink peers can address
+        else if (host_location && transport_list_[UBMEM])
+            options.type = UBMEM;
         else if (transport_list_[RDMA])
             options.type = RDMA;
         else if (transport_list_[UB])
@@ -1002,15 +1067,24 @@ Status TransferEngineImpl::freeLocalMemory(void* addr) {
                     }
                 }
             }
-            auto status = it->transport->freeLocalMemory(addr, it->size);
+            bool consumed = false;
+            Status status;
+#ifdef USE_UBMEM
+            if (auto* ubmem = dynamic_cast<UbMemTransport*>(it->transport)) {
+                status = ubmem->freeManagedMemory(addr, consumed);
+            } else
+#endif
+            {
+                status = it->transport->freeLocalMemory(addr, it->size);
+                consumed = status.ok();
+            }
             if (!status.ok()) {
                 LOG(WARNING)
                     << "Failed to free local memory, addr=" << addr
                     << ", size=" << it->size << ": " << status.ToString();
-                return status;
             }
-            allocated_memory_.erase(it);
-            return Status::OK();
+            if (consumed) allocated_memory_.erase(it);
+            return status;
         }
     }
     return Status::InvalidArgument("Address region not registered" LOC_MARK);
@@ -1099,6 +1173,7 @@ std::vector<TransportType> TransferEngineImpl::getSupportedTransports(
     // advertises host-to-host capability, so host network order is intact.
     if (transport_list_[XPU]) result.push_back(XPU);
     if (transport_list_[MLU]) result.push_back(MLU);
+    if (transport_list_[UBMEM]) result.push_back(UBMEM);
     if (transport_list_[RDMA]) result.push_back(RDMA);
     if (transport_list_[UB]) result.push_back(UB);
     if (transport_list_[FABRIC]) result.push_back(FABRIC);
@@ -1115,6 +1190,141 @@ std::vector<TransportType> TransferEngineImpl::getSupportedTransports(
     return result;
 }
 
+#ifdef USE_UBMEM
+uint64_t TransferEngineImpl::ensureUbmemGuardOwnerId() {
+    uint64_t id = ubmem_guard_owner_id_.load(std::memory_order_acquire);
+    if (id != 0) return id;
+    uint64_t fresh = ubmem::ProcessUserAddrGuard::nextOwnerId();
+    if (ubmem_guard_owner_id_.compare_exchange_strong(
+            id, fresh, std::memory_order_acq_rel)) {
+        return fresh;
+    }
+    return id;
+}
+
+Status TransferEngineImpl::retryRegistrationRollbacks(uint64_t addr,
+                                                      size_t length) {
+    // The failed add was never published by SegmentTracker. Keep the
+    // descriptor and the guard together until that backend confirms removal.
+    for (;;) {
+        FailedRegistration entry;
+        {
+            std::lock_guard<std::mutex> lock(ubmem_non_ubmem_tokens_mu_);
+            auto it =
+                std::find_if(failed_registrations_.begin(),
+                             failed_registrations_.end(), [&](const auto& e) {
+                                 return (!addr || e.desc.addr == addr) &&
+                                        (!length || e.desc.length == length);
+                             });
+            if (it == failed_registrations_.end()) return Status::OK();
+            if (it->cleaning)
+                return Status::TooManyRequests(
+                    "Registration rollback in progress" LOC_MARK);
+            entry = *it;
+            it->cleaning = true;
+        }
+        auto& transport = transport_list_[entry.type];
+        Status status = transport ? transport->removeMemoryBuffer(entry.desc)
+                                  : Status::DeviceNotFound(
+                                        "Transport unavailable for "
+                                        "registration rollback" LOC_MARK);
+        {
+            std::lock_guard<std::mutex> lock(ubmem_non_ubmem_tokens_mu_);
+            auto it = std::find_if(
+                failed_registrations_.begin(), failed_registrations_.end(),
+                [&](const auto& e) { return e.token == entry.token; });
+            // Only the caller that set cleaning can erase this token. Other
+            // retries may append records while the backend is unlocked.
+            if (it == failed_registrations_.end())
+                return Status::InternalError(
+                    "Lost registration rollback record" LOC_MARK);
+            if (!status.ok()) {
+                it->cleaning = false;
+                return status;
+            }
+            failed_registrations_.erase(it);
+        }
+        ubmem::ProcessUserAddrGuard::instance().releaseNonUbmem(entry.token);
+    }
+}
+
+void TransferEngineImpl::releaseNonUbmemRegTokens(uint64_t addr,
+                                                  uint64_t length,
+                                                  TransportType type) {
+    std::vector<uint64_t> tokens_to_release;
+    {
+        std::lock_guard<std::mutex> tlk(ubmem_non_ubmem_tokens_mu_);
+        auto it = ubmem_non_ubmem_tokens_.find(addr);
+        if (it == ubmem_non_ubmem_tokens_.end()) return;
+        auto& vec = it->second;
+        for (auto vit = vec.begin(); vit != vec.end();) {
+            if (vit->length == length && vit->type == type) {
+                tokens_to_release.push_back(vit->token);
+                vit = vec.erase(vit);
+            } else {
+                ++vit;
+            }
+        }
+        if (vec.empty()) ubmem_non_ubmem_tokens_.erase(it);
+    }
+    auto& ua_guard = ubmem::ProcessUserAddrGuard::instance();
+    for (uint64_t tok : tokens_to_release) ua_guard.releaseNonUbmem(tok);
+}
+#endif
+
+Status TransferEngineImpl::acquireTaskIoGuardTokens(TaskInfo& task,
+                                                    TransportType type) {
+#ifdef USE_UBMEM
+    if (type == UBMEM || task.derived) return Status::OK();
+    // Drop any stale token left by a previous attempt before re-acquiring.
+    releaseTaskIoGuardTokens(task);
+    const uint64_t length = task.request.length;
+    if (length == 0) return Status::OK();
+    auto& guard = ubmem::ProcessUserAddrGuard::instance();
+    const uint64_t owner_id = ensureUbmemGuardOwnerId();
+    const uint64_t src = reinterpret_cast<uint64_t>(task.request.source);
+    const uint64_t src_tok = guard.tryAcquireNonUbmemIo(owner_id, src, length);
+    if (src_tok == 0) {
+        return Status::InvalidArgument(
+            "Source range is exported via obmm_export_useraddr; refusing "
+            "non-UBMEM transport submission" LOC_MARK);
+    }
+    uint64_t dst_tok = 0;
+    if (task.request.target_id == LOCAL_SEGMENT_ID) {
+        dst_tok = guard.tryAcquireNonUbmemIo(owner_id,
+                                             task.request.target_offset, length);
+        if (dst_tok == 0) {
+            guard.releaseNonUbmemIo(src_tok);
+            return Status::InvalidArgument(
+                "Local target range is exported via obmm_export_useraddr; "
+                "refusing non-UBMEM transport submission" LOC_MARK);
+        }
+    }
+    task.io_guard_src_token = src_tok;
+    task.io_guard_dst_token = dst_tok;
+#else
+    (void)task;
+    (void)type;
+#endif
+    return Status::OK();
+}
+
+void TransferEngineImpl::releaseTaskIoGuardTokens(TaskInfo& task) {
+#ifdef USE_UBMEM
+    if (task.io_guard_src_token == 0 && task.io_guard_dst_token == 0) return;
+    auto& guard = ubmem::ProcessUserAddrGuard::instance();
+    guard.releaseNonUbmemIo(task.io_guard_src_token);
+    guard.releaseNonUbmemIo(task.io_guard_dst_token);
+#endif
+    task.io_guard_src_token = 0;
+    task.io_guard_dst_token = 0;
+}
+
+void TransferEngineImpl::releaseBatchIoGuardTokens(Batch* batch) {
+    if (!batch) return;
+    for (auto& task : batch->task_list) releaseTaskIoGuardTokens(task);
+}
+
 Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
                                                std::vector<size_t> size_list,
                                                MemoryOptions& options) {
@@ -1129,12 +1339,41 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
     }
 
     // Build BufferDescs: warm-up → NUMA probe → fill location
+#ifdef USE_UBMEM
+    auto* ubmem_xport =
+        dynamic_cast<UbMemTransport*>(transport_list_[UBMEM].get());
+    auto& ua_guard = ubmem::ProcessUserAddrGuard::instance();
+    const uint64_t ua_owner_id = ensureUbmemGuardOwnerId();
+#endif
     std::vector<BufferDesc> desc_list;
     desc_list.reserve(addr_list.size());
     for (size_t i = 0; i < addr_list.size(); ++i) {
         BufferDesc desc;
         desc.addr = (uint64_t)addr_list[i];
         desc.length = size_list[i];
+
+#ifdef USE_UBMEM
+        const uint64_t warmup_token =
+            ua_guard.tryBeginWarmup(desc.addr, desc.length);
+        const bool overlaps_existing_useraddr = (warmup_token == 0);
+        if (overlaps_existing_useraddr && options.type != UBMEM &&
+            options.type != UNSPEC) {
+            return Status::InvalidArgument(
+                "Memory range is exported via obmm_export_useraddr and cannot "
+                "be registered on non-UBMEM transports" LOC_MARK);
+        }
+        struct WarmupScopeGuard {
+            ubmem::ProcessUserAddrGuard& guard;
+            uint64_t token;
+            void release() {
+                if (token != 0) {
+                    guard.endWarmup(token);
+                    token = 0;
+                }
+            }
+            ~WarmupScopeGuard() { release(); }
+        } warmup_scope{ua_guard, warmup_token};
+#endif
 
         auto& platform = Platform::getLoader();
 #ifdef USE_CUDA
@@ -1149,13 +1388,36 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
         // MR warm-up: pin pages via temp ibv_reg_mr, benefits both
         // subsequent RDMA registration and NUMA probing
         bool pages_pinned = false;
-        for (auto type : transports) {
-            if (transport_list_[type]->warmupMemory(addr_list[i],
-                                                    size_list[i])) {
-                pages_pinned = true;
-                break;
+#ifdef USE_UBMEM
+        if (!overlaps_existing_useraddr)
+#endif
+        {
+            Transport::RetainWarmupRange retain;
+#ifdef USE_UBMEM
+            // Only a failed native deregistration invokes the factory while
+            // warmup is active. The release callback can outlive this engine.
+            retain = [&desc, ua_owner_id] {
+                auto& guard = ubmem::ProcessUserAddrGuard::instance();
+                const auto token =
+                    guard.tryAcquireNonUbmem(ua_owner_id, desc.addr, desc.length);
+                return [token] {
+                    ubmem::ProcessUserAddrGuard::instance().releaseNonUbmem(token);
+                };
+            };
+#endif
+            for (auto type : transports) {
+                bool pinned = false;
+                CHECK_STATUS(transport_list_[type]->warmupMemoryChecked(
+                    addr_list[i], size_list[i], pinned, retain));
+                if (pinned) {
+                    pages_pinned = true;
+                    break;
+                }
             }
         }
+#ifdef USE_UBMEM
+        warmup_scope.release();
+#endif
 
         // NUMA probe: skip prefault if warm-up already pinned pages
         std::vector<RangeLocation> entries;
@@ -1229,8 +1491,23 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
     };
     const bool required_export =
         std::any_of(desc_list.begin(), desc_list.end(), needs_export);
+    const bool required_ubmem_export =
+        options.type == UBMEM && options.perm != kLocalReadWrite;
     const auto requested_descs =
-        required_export ? desc_list : std::vector<BufferDesc>{};
+        (required_export || required_ubmem_export) ? desc_list
+                                                   : std::vector<BufferDesc>{};
+    auto valid_ubmem_export = [&](const BufferDesc& existing) {
+        if (existing.permission == kLocalReadWrite) return false;
+        if (options.perm == kGlobalReadWrite &&
+            existing.permission != kGlobalReadWrite) {
+            return false;
+        }
+        auto attr_it = existing.transport_attrs.find(UBMEM);
+        return attr_it != existing.transport_attrs.end() &&
+               !attr_it->second.empty() &&
+               std::find(existing.transports.begin(), existing.transports.end(),
+                         UBMEM) != existing.transports.end();
+    };
     if (required_export && ((options.type != UNSPEC && options.type != MNNVL) ||
                             !transport_list_[MNNVL]))
         return Status::InvalidArgument(
@@ -1239,6 +1516,11 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
     auto status = local_segment_tracker_->addInBatch(
         desc_list,
         [&](std::vector<BufferDesc>& descs) -> Status {
+#ifdef USE_UBMEM
+            for (const auto& desc : descs) {
+                CHECK_STATUS(retryRegistrationRollbacks(desc.addr, desc.length));
+            }
+#endif
             // Duplicate ranges are pinned by SegmentTracker before this
             // callback. Never turn an existing local-only registration into a
             // successful remotely accessible strict registration without an
@@ -1259,6 +1541,40 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
                     });
                 if (!existing_status.ok()) return existing_status;
             }
+            if (required_ubmem_export) {
+                auto existing_status = local_segment_tracker_->forEach(
+                    [&](const BufferDesc& existing) {
+                        for (const auto& requested : requested_descs) {
+                            if (existing.addr == requested.addr &&
+                                existing.length == requested.length &&
+                                !valid_ubmem_export(existing)) {
+                                return Status::InvalidArgument(
+                                    "Existing registration has no compatible "
+                                    "UBMEM export or permission" LOC_MARK);
+                            }
+                        }
+                        return Status::OK();
+                    });
+                if (!existing_status.ok()) return existing_status;
+            }
+#ifdef USE_UBMEM
+            // Reject explicit non-UBMEM registrations that raced with a
+            // concurrent obmm_export_useraddr on the exact same range in ANY
+            // engine in this process (which SegmentTracker would otherwise
+            // treat as a duplicate ref-count bump with empty `descs`).
+            if (options.type != UNSPEC && options.type != UBMEM) {
+                for (size_t i = 0; i < addr_list.size(); ++i) {
+                    if (ua_guard.overlapsUserAddr(
+                            reinterpret_cast<uint64_t>(addr_list[i]),
+                            size_list[i])) {
+                        return Status::InvalidArgument(
+                            "Memory range is exported via obmm_export_useraddr "
+                            "and cannot be registered on non-UBMEM transports"
+                            LOC_MARK);
+                    }
+                }
+            }
+#endif
             const bool hp_tcp_required =
                 options.type == HP_TCP ||
                 (options.type == UNSPEC && transports.size() == 1 &&
@@ -1267,21 +1583,276 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
                 options.type == FABRIC ||
                 (options.type == UNSPEC &&
                  conf_->get("transports/force_fabric", false));
-            std::vector<TransportType> registered_transports;
+            // Only roll back ranges that were actually passed to a backend.
+            std::vector<std::pair<TransportType, std::vector<bool>>>
+                registered_transports;
+#ifdef USE_UBMEM
+            struct AcquiredGuardToken {
+                TransportType type = UNSPEC;
+                uint64_t addr = 0;
+                uint64_t length = 0;
+                uint64_t token = 0;
+            };
+            std::vector<AcquiredGuardToken> batch_non_ubmem_tokens;
+            auto releaseBatchNonUbmemTokens = [&] {
+                for (const auto& t : batch_non_ubmem_tokens) {
+                    ua_guard.releaseNonUbmem(t.token);
+                }
+                batch_non_ubmem_tokens.clear();
+            };
+            // Settles the batch tokens that transport `t` holds for `d` after
+            // a rollback removeMemoryBuffer(): release on confirmed removal,
+            // otherwise retain them in the engine map so the range stays
+            // isolated from obmm_export_useraddr.
+            auto settleBatchTokens = [&](TransportType t, const BufferDesc& d,
+                                         bool removed_ok) {
+                for (auto it = batch_non_ubmem_tokens.begin();
+                     it != batch_non_ubmem_tokens.end();) {
+                    if (it->type != t || it->addr != d.addr ||
+                        it->length != d.length) {
+                        ++it;
+                        continue;
+                    }
+                    if (removed_ok) {
+                        ua_guard.releaseNonUbmem(it->token);
+                    } else {
+                        std::lock_guard<std::mutex> tlk(
+                            ubmem_non_ubmem_tokens_mu_);
+                        failed_registrations_.push_back(
+                            FailedRegistration{it->type, d, it->token, false});
+                    }
+                    it = batch_non_ubmem_tokens.erase(it);
+                }
+            };
+#endif
             auto rollbackRegisteredTransports = [&] {
-                for (auto registered : registered_transports) {
-                    for (auto& desc : descs) {
+                for (const auto& [registered, attempted] :
+                     registered_transports) {
+                    for (size_t i = 0; i < descs.size(); ++i) {
+                        if (!attempted[i]) continue;
+                        auto& desc = descs[i];
                         auto cleanup =
                             transport_list_[registered]->removeMemoryBuffer(
                                 desc);
                         if (!cleanup.ok()) LOG(WARNING) << cleanup.ToString();
+#ifdef USE_UBMEM
+                        settleBatchTokens(registered, desc, cleanup.ok());
+#endif
                     }
                 }
+#ifdef USE_UBMEM
+                // Tokens left belong to no registered transport.
+                releaseBatchNonUbmemTokens();
+#endif
             };
+#ifdef USE_UBMEM
+            auto rangesOverlapU64 = [](uint64_t a, uint64_t alen, uint64_t b,
+                                       uint64_t blen) {
+                if (alen == 0 || blen == 0) return false;
+                if (alen > std::numeric_limits<uint64_t>::max() - a ||
+                    blen > std::numeric_limits<uint64_t>::max() - b) {
+                    return true;
+                }
+                return a < b + blen && b < a + alen;
+            };
+            std::vector<bool> has_existing_non_ubmem(descs.size(), false);
+            std::vector<bool> excluded_from_non_ubmem(descs.size(), false);
+            if (!descs.empty()) {
+                for (size_t i = 0; i < descs.size(); ++i) {
+                    if (ua_guard.overlapsNonUbmem(descs[i].addr,
+                                                  descs[i].length)) {
+                        has_existing_non_ubmem[i] = true;
+                    }
+                }
+                if (ubmem_xport) {
+                    (void)local_segment_tracker_->forEach(
+                        [&](const BufferDesc& existing) {
+                            const bool existing_is_ubmem_exclusive =
+                                existing.permission != kLocalReadWrite &&
+                                existing.transports.size() == 1 &&
+                                existing.transports[0] == UBMEM;
+                            const bool existing_has_other =
+                                !existing_is_ubmem_exclusive &&
+                                !ubmem_xport->isManagedPoolRange(
+                                    existing.addr, existing.length);
+                            if (!existing_has_other) return Status::OK();
+                            for (size_t i = 0; i < descs.size(); ++i) {
+                                if (rangesOverlapU64(existing.addr,
+                                                     existing.length,
+                                                     descs[i].addr,
+                                                     descs[i].length)) {
+                                    has_existing_non_ubmem[i] = true;
+                                }
+                            }
+                            return Status::OK();
+                        });
+                }
+            }
+#endif
             Status first_error = Status::OK();
             for (auto type : transports) {
+                std::vector<bool> attempted(descs.size(), true);
                 const auto before = descs;
-                auto s = transport_list_[type]->addMemoryBuffer(descs, options);
+                Status s = Status::OK();
+#ifdef USE_UBMEM
+                if (ubmem_xport && type == UBMEM &&
+                    options.perm != kLocalReadWrite) {
+                    std::fill(attempted.begin(), attempted.end(), false);
+                    std::vector<size_t> eligible_idx;
+                    std::vector<BufferDesc> eligible_descs;
+                    for (size_t i = 0; i < descs.size(); ++i) {
+                        const bool is_managed_pool =
+                            ubmem_xport->isManagedPoolRange(descs[i].addr,
+                                                            descs[i].length);
+                        if ((has_existing_non_ubmem[i] ||
+                             !descs[i].transports.empty()) &&
+                            !is_managed_pool) {
+                            if (options.type == UBMEM) {
+                                s = Status::InvalidArgument(
+                                    "Cannot obmm_export_useraddr a range "
+                                    "already registered on non-UBMEM "
+                                    "transports" LOC_MARK);
+                                break;
+                            }
+                            continue;
+                        }
+                        eligible_idx.push_back(i);
+                        eligible_descs.push_back(descs[i]);
+                    }
+                    if (s.ok() && !eligible_descs.empty()) {
+                        for (auto i : eligible_idx) attempted[i] = true;
+                        s = transport_list_[type]->addMemoryBuffer(
+                            eligible_descs, options);
+                        if (s.ok()) {
+                            bool any_ubmem_tagged = false;
+                            for (size_t k = 0; k < eligible_idx.size(); ++k) {
+                                if (std::find(
+                                        eligible_descs[k].transports.begin(),
+                                        eligible_descs[k].transports.end(),
+                                        UBMEM) !=
+                                    eligible_descs[k].transports.end()) {
+                                    any_ubmem_tagged = true;
+                                }
+                                descs[eligible_idx[k]] =
+                                    std::move(eligible_descs[k]);
+                            }
+                            if (!any_ubmem_tagged) {
+                                continue;
+                            }
+                        }
+                    } else if (s.ok()) {
+                        // All buffers in this batch were skipped by UBMEM; do
+                        // not count UBMEM as a registered backend.
+                        continue;
+                    }
+                } else if (type != UBMEM) {
+                    // openEuler obmm_export_useraddr invalidates kernel
+                    // linear-map PTEs across the entire process until unexport:
+                    // reserve non-UBMEM intervals in ProcessUserAddrGuard
+                    // BEFORE touching pages on any non-UBMEM transport.
+                    std::fill(attempted.begin(), attempted.end(), false);
+                    std::vector<size_t> safe_idx;
+                    std::vector<BufferDesc> safe_descs;
+                    std::vector<uint64_t> safe_tokens;
+                    bool skipped_useraddr = false;
+                    for (size_t i = 0; i < descs.size(); ++i) {
+                        const bool is_managed_pool =
+                            ubmem_xport && ubmem_xport->isManagedPoolRange(
+                                               descs[i].addr, descs[i].length);
+                        uint64_t tok = 0;
+                        if (!is_managed_pool) {
+                            tok = ua_guard.tryAcquireNonUbmem(
+                                ua_owner_id, descs[i].addr, descs[i].length);
+                            if (tok == 0) {
+                                skipped_useraddr = true;
+                                excluded_from_non_ubmem[i] = true;
+                                continue;
+                            }
+                        } else if (ua_guard.overlapsUserAddr(descs[i].addr,
+                                                             descs[i].length)) {
+                            skipped_useraddr = true;
+                            excluded_from_non_ubmem[i] = true;
+                            continue;
+                        }
+                        safe_idx.push_back(i);
+                        safe_descs.push_back(descs[i]);
+                        safe_tokens.push_back(tok);
+                    }
+                    auto releaseXportTokens = [&] {
+                        for (uint64_t t : safe_tokens) {
+                            ua_guard.releaseNonUbmem(t);
+                        }
+                        safe_tokens.clear();
+                    };
+                    if (skipped_useraddr &&
+                        (options.type != UNSPEC ||
+                         (type == HP_TCP && hp_tcp_required) ||
+                         (type == FABRIC && fabric_required))) {
+                        releaseXportTokens();
+                        s = Status::InvalidArgument(
+                            "Memory range exported via obmm_export_useraddr "
+                            "cannot be registered on non-UBMEM "
+                            "transport" LOC_MARK);
+                    } else if (!safe_descs.empty()) {
+                        for (auto i : safe_idx) attempted[i] = true;
+                        s = transport_list_[type]->addMemoryBuffer(safe_descs,
+                                                                   options);
+                        if (s.ok()) {
+                            for (size_t k = 0; k < safe_idx.size(); ++k) {
+                                // Keep a token only when this transport
+                                // actually holds the buffer (published tag or
+                                // local-only tracking). No-op backends (e.g.
+                                // IOURING, CPU GDS, non-shm SHM, MNNVL without
+                                // host registration) must not leave a
+                                // permanent registration interval behind.
+                                const bool held =
+                                    std::find(safe_descs[k].transports.begin(),
+                                              safe_descs[k].transports.end(),
+                                              type) !=
+                                        safe_descs[k].transports.end() ||
+                                    transport_list_[type]->tracksLocalBuffer(
+                                        safe_descs[k]);
+                                if (safe_tokens[k] != 0) {
+                                    if (held) {
+                                        batch_non_ubmem_tokens.push_back(
+                                            AcquiredGuardToken{
+                                                type, safe_descs[k].addr,
+                                                safe_descs[k].length,
+                                                safe_tokens[k]});
+                                    } else {
+                                        ua_guard.releaseNonUbmem(
+                                            safe_tokens[k]);
+                                    }
+                                }
+                                descs[safe_idx[k]] = std::move(safe_descs[k]);
+                            }
+                            safe_tokens.clear();
+                        } else {
+                            // Even a failed vector call can leave some
+                            // descriptors registered. Keep their native output
+                            // and all reservations through defensive rollback.
+                            for (size_t k = 0; k < safe_idx.size(); ++k) {
+                                auto& d = safe_descs[k];
+                                if (safe_tokens[k]) {
+                                    batch_non_ubmem_tokens.push_back(
+                                        {type, d.addr, d.length,
+                                         safe_tokens[k]});
+                                }
+                                descs[safe_idx[k]] = std::move(d);
+                            }
+                            safe_tokens.clear();
+                        }
+                    } else {
+                        releaseXportTokens();
+                        // All buffers in this batch are UBMEM useraddr-only;
+                        // skip registering them on this transport cleanly.
+                        continue;
+                    }
+                } else
+#endif
+                {
+                    s = transport_list_[type]->addMemoryBuffer(descs, options);
+                }
                 if (s.ok() && type == MNNVL && required_export) {
                     for (const auto& desc : descs) {
                         if (needs_export(desc) && !valid_export(desc)) {
@@ -1292,28 +1863,30 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
                     }
                 }
                 if (!s.ok()) {
-                    // addMemoryBuffer implementations are required to be
-                    // transactional, but invoke remove on the failing
-                    // transport as defensive cleanup for a partially
-                    // constructed backend.
-                    for (auto& desc : descs) {
+                    // Vector registration can partially succeed (e.g. FABRIC).
+                    // Hold each range until its own native cleanup confirms.
+                    for (size_t i = 0; i < descs.size(); ++i) {
+                        if (!attempted[i]) continue;
+                        auto& desc = descs[i];
                         auto cleanup =
                             transport_list_[type]->removeMemoryBuffer(desc);
                         if (!cleanup.ok()) LOG(WARNING) << cleanup.ToString();
+#ifdef USE_UBMEM
+                        settleBatchTokens(type, desc, cleanup.ok());
+#endif
                     }
                     descs = before;
                     if (first_error.ok()) first_error = s;
                     if (type == MNNVL && required_export) {
                         TentMetrics::instance().recordMnnvlEvent(
                             TentMetrics::MnnvlEvent::StrictFailure);
-                        for (auto registered : registered_transports) {
-                            for (auto desc : descs)
-                                (void)transport_list_[registered]
-                                    ->removeMemoryBuffer(desc);
-                        }
+                        rollbackRegisteredTransports();
                         return s;
                     }
-                    if (type == HP_TCP && hp_tcp_required) return s;
+                    if (type == HP_TCP && hp_tcp_required) {
+                        rollbackRegisteredTransports();
+                        return s;
+                    }
                     if (type == FABRIC && fabric_required) {
                         rollbackRegisteredTransports();
                         return s;
@@ -1323,14 +1896,37 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
                     // the long-standing best-effort behavior across several
                     // installed transports, but may not publish a buffer for
                     // which every backend failed.
-                    if (options.type != UNSPEC) return s;
+                    if (options.type != UNSPEC) {
+                        rollbackRegisteredTransports();
+                        return s;
+                    }
                     continue;
                 }
-                registered_transports.push_back(type);
+                registered_transports.emplace_back(type, std::move(attempted));
             }
             if (registered_transports.empty() && !first_error.ok()) {
+#ifdef USE_UBMEM
+                releaseBatchNonUbmemTokens();
+#endif
                 return first_error;
             }
+#ifdef USE_UBMEM
+            for (size_t i = 0; i < descs.size(); ++i) {
+                const bool blocked_by_useraddr =
+                    excluded_from_non_ubmem[i] ||
+                    (options.perm != kLocalReadWrite &&
+                     ua_guard.overlapsUserAddr(descs[i].addr, descs[i].length));
+                const bool ubmem_unusable_remote =
+                    ubmem_xport && options.perm != kLocalReadWrite &&
+                    descs[i].transports.empty();
+                if ((blocked_by_useraddr || ubmem_unusable_remote) &&
+                    descs[i].transports.empty()) {
+                    rollbackRegisteredTransports();
+                    return Status::InvalidArgument(
+                        "Registered buffer has no usable transport" LOC_MARK);
+                }
+            }
+#endif
             if (fabric_required) {
                 for (const auto& desc : descs) {
                     if (transport_list_[FABRIC]->tracksLocalBuffer(desc)) {
@@ -1342,6 +1938,16 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
                         "memory" LOC_MARK);
                 }
             }
+#ifdef USE_UBMEM
+            if (!batch_non_ubmem_tokens.empty()) {
+                std::lock_guard<std::mutex> tlk(ubmem_non_ubmem_tokens_mu_);
+                for (const auto& t : batch_non_ubmem_tokens) {
+                    ubmem_non_ubmem_tokens_[t.addr].push_back(
+                        NonUbmemRegToken{t.type, t.length, t.token});
+                }
+                batch_non_ubmem_tokens.clear();
+            }
+#endif
             // desc.transports lists the transports that actually registered
             // the buffer (each transport appends itself on success).
             for (auto& desc : descs) {
@@ -1369,6 +1975,11 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
 // WARNING: before exiting TE, make sure that all local memory are
 // unregistered, otherwise the CUDA may halt!
 Status TransferEngineImpl::unregisterLocalMemory(void* addr, size_t size) {
+#ifdef USE_UBMEM
+    if (addr)
+        CHECK_STATUS(
+            retryRegistrationRollbacks(reinterpret_cast<uint64_t>(addr), size));
+#endif
     bool removed = false;
     auto status = local_segment_tracker_->remove(
         (uint64_t)addr, size, [&](BufferDesc& desc) -> Status {
@@ -1389,6 +2000,17 @@ Status TransferEngineImpl::unregisterLocalMemory(
     bool removed_any = false;
     Status first_error;
     for (size_t i = 0; i < addr_list.size(); ++i) {
+#ifdef USE_UBMEM
+        if (addr_list[i]) {
+            auto pending = retryRegistrationRollbacks(
+                reinterpret_cast<uint64_t>(addr_list[i]),
+                size_list.empty() ? 0 : size_list[i]);
+            if (!pending.ok()) {
+                first_error = pending;
+                break;
+            }
+        }
+#endif
         bool removed = false;
         auto status = local_segment_tracker_->remove(
             (uint64_t)addr_list[i], size_list.empty() ? 0 : size_list[i],
@@ -1420,13 +2042,34 @@ Status TransferEngineImpl::deregisterRemovedBuffer(BufferDesc& desc) {
                       registered_transports.end(),
                       transport_type) != registered_transports.end();
         BufferDesc transport_desc = desc;
-        if (!advertised && !transport->tracksLocalBuffer(transport_desc))
+        if (!advertised && !transport->tracksLocalBuffer(transport_desc)) {
+#ifdef USE_UBMEM
+            // The transport no longer holds this range at all.
+            releaseNonUbmemRegTokens(original_desc.addr, original_desc.length,
+                                     transport_type);
+#endif
             continue;
+        }
         auto status = transport->removeMemoryBuffer(transport_desc);
         if (!status.ok()) {
             if (first_error.ok()) first_error = status;
+            // A partially retired native registration is no longer usable.
+            // Keep its guard and let tracksLocalBuffer drive the next retry,
+            // but do not publish the removed keys on the restored descriptor.
+            const auto& remaining = transport_desc.transports;
+            if (advertised && std::find(remaining.begin(), remaining.end(),
+                                        transport_type) == remaining.end()) {
+                desc = std::move(transport_desc);
+                TentMetrics::instance().recordRegisteredBufferBytes(
+                    transport_type,
+                    -static_cast<int64_t>(original_desc.length));
+            }
             continue;
         }
+#ifdef USE_UBMEM
+        releaseNonUbmemRegTokens(original_desc.addr, original_desc.length,
+                                 transport_type);
+#endif
         desc = std::move(transport_desc);
         desc.transports.erase(
             std::remove(desc.transports.begin(), desc.transports.end(),
@@ -1517,6 +2160,7 @@ Status TransferEngineImpl::freeBatch(BatchID batch_id) {
                     if (transport && sub_batch)
                         transport->freeSubBatch(sub_batch);
                 }
+                releaseBatchIoGuardTokens(batch);
                 {
                     BatchShard& shard = batchShard(batch_id);
                     std::lock_guard<std::recursive_mutex> shard_reg_lk(
@@ -1666,6 +2310,7 @@ Status TransferEngineImpl::lazyFreeBatch() {
                 auto& sub_batch = batch->sub_batch[type];
                 if (transport && sub_batch) transport->freeSubBatch(sub_batch);
             }
+            releaseBatchIoGuardTokens(batch);
             {
                 BatchShard& shard = batchShard(batch_id);
                 std::lock_guard<std::recursive_mutex> shard_reg_lk(shard.mtx);
@@ -1971,6 +2616,8 @@ SelectionResult TransferEngineImpl::planTransport(const Request& request,
             local_mtype == MTYPE_XPU || remote_mtype == MTYPE_XPU;
         const bool mlu_side =
             local_mtype == MTYPE_MLU || remote_mtype == MTYPE_MLU;
+        const bool tpu_side =
+            local_mtype == MTYPE_TPU || remote_mtype == MTYPE_TPU;
         if (cuda_side || xpu_side || mlu_side) {
             rdma_direct = allow_device_direct &&
                           (hint == UNSPEC || hint == RDMA) &&
@@ -1992,6 +2639,15 @@ SelectionResult TransferEngineImpl::planTransport(const Request& request,
             findStagingPolicy(request, host_staging_params,
                               allow_device_direct);
             if (host_staging_params.empty() && !xpu_ipc && !mlu_ipc)
+                return SelectionResult{};
+        } else if (tpu_side && transport_list_[TPU]) {
+            findStagingPolicy(request, host_staging_params,
+                              allow_device_direct);
+            // HBM is not NIC-addressable: a remote TPU transfer without a
+            // resolvable host DRAM stage must fail closed instead of handing
+            // the device address to a host network transport.
+            if (host_staging_params.empty() &&
+                request.target_id != LOCAL_SEGMENT_ID)
                 return SelectionResult{};
         } else if (cuda_side && !direct) {
             findStagingPolicy(request, host_staging_params,
@@ -2016,8 +2672,13 @@ SelectionResult TransferEngineImpl::planTransport(const Request& request,
                                             buffer->transports.end(),
                                             type) != buffer->transports.end();
             };
-            for (auto type : {RDMA, FABRIC, TCP, HP_TCP}) {
-                if (transport_list_[type] && carries(local_entry, type) &&
+            for (auto type : {UBMEM, RDMA, FABRIC, TCP, HP_TCP}) {
+                // UB.MEM initiator CPU buffers (e.g. kLocalReadWrite) do not
+                // require a local UB.MEM transport tag; only an unstaged
+                // remote target buffer must be OBMM-exported.
+                const bool local_ok =
+                    (type == UBMEM) ? true : carries(local_entry, type);
+                if (transport_list_[type] && local_ok &&
                     carries(remote_entry, type)) {
                     staging_transports.push_back(type);
                 }
@@ -2055,6 +2716,11 @@ SelectionResult TransferEngineImpl::planTransport(const Request& request,
 
     // Legacy mode: use original logic (before TransportSelector). Strict
     // routes must honor policy authorization even in legacy mode.
+#ifdef USE_UBMEM
+    const bool source_is_ubmem_useraddr =
+        ubmem::ProcessUserAddrGuard::instance().overlapsUserAddr(
+            reinterpret_cast<uint64_t>(request.source), request.length);
+#endif
     if (!strict_route && transport_selector_ &&
         transport_selector_->isLegacyMode() &&
         !transport_selector_->isForceTcp() &&
@@ -2062,6 +2728,9 @@ SelectionResult TransferEngineImpl::planTransport(const Request& request,
         SelectionResult result;
         std::vector<TransportType> raw;
         if (desc->type == SegmentType::File) {
+#ifdef USE_UBMEM
+            if (source_is_ubmem_useraddr) return result;
+#endif
             if (checkAvailability(transport_list_[GDS], local_mtype))
                 raw.push_back(GDS);
             if (checkAvailability(transport_list_[IOURING], local_mtype))
@@ -2084,6 +2753,15 @@ SelectionResult TransferEngineImpl::planTransport(const Request& request,
                                              ? staging_transports
                                              : entry->transports;
                 for (auto type : candidates) {
+                    if (static_cast<int>(type) <= static_cast<int>(UNSPEC) ||
+                        static_cast<int>(type) >= kSupportedTransportTypes) {
+                        continue;
+                    }
+#ifdef USE_UBMEM
+                    if (source_is_ubmem_useraddr && type != UBMEM) {
+                        continue;
+                    }
+#endif
                     if (local_mlu_staging) {
                         if (type == MLU) raw.push_back(type);
                         continue;
@@ -2144,6 +2822,9 @@ SelectionResult TransferEngineImpl::planTransport(const Request& request,
     ctx.rdma_device_direct = rdma_direct;
 
     if (desc->type == SegmentType::File) {
+#ifdef USE_UBMEM
+        if (source_is_ubmem_useraddr) return SelectionResult{};
+#endif
         // File segment: use selector with empty buffer_transports
         ctx.segment_type = SegmentType::File;
         ctx.same_machine = true;  // File is always local
@@ -2178,10 +2859,27 @@ SelectionResult TransferEngineImpl::planTransport(const Request& request,
             local_copy_transports.push_back(MNNVL);
             ctx.buffer_transports = &local_copy_transports;
         }
+#ifdef USE_UBMEM
+        if (source_is_ubmem_useraddr) {
+            if (!ctx.buffer_transports ||
+                std::find(ctx.buffer_transports->begin(),
+                          ctx.buffer_transports->end(),
+                          UBMEM) == ctx.buffer_transports->end()) {
+                return SelectionResult{};
+            }
+            local_copy_transports = {UBMEM};
+            ctx.buffer_transports = &local_copy_transports;
+        }
+#endif
     }
 
     auto result = transport_selector_->select(ctx, transport_list_,
                                               transport_index, hint);
+#ifdef USE_UBMEM
+    if (source_is_ubmem_useraddr && result.transport != UBMEM) {
+        return SelectionResult{};
+    }
+#endif
     if (strict_route && result.transport != MNNVL) {
         TentMetrics::instance().recordMnnvlEvent(
             TentMetrics::MnnvlEvent::StrictFailure);
@@ -2645,9 +3343,9 @@ void TransferEngineImpl::findStagingPolicy(const Request& request,
     // local HBM<->host executor), mirroring how the CUDA cases gate on NVLINK.
     // An empty stage location means "no staging needed on that side".
     if (transport_list_[TPU] &&
-        (transport_list_[RDMA] || transport_list_[UB] ||
-         transport_list_[FABRIC] || transport_list_[TCP] ||
-         transport_list_[HP_TCP])) {
+        (transport_list_[UBMEM] || transport_list_[RDMA] ||
+         transport_list_[UB] || transport_list_[FABRIC] ||
+         transport_list_[TCP] || transport_list_[HP_TCP])) {
         if (local_mtype == MTYPE_TPU && remote_mtype == MTYPE_TPU) {
             policy.clear();
             policy.push_back(server_addr);
@@ -2664,6 +3362,18 @@ void TransferEngineImpl::findStagingPolicy(const Request& request,
             policy.push_back("");  // local already host DRAM
             policy.push_back(desc->getMemory().topology.findNearMem(remote));
         }
+        // Every TPU side must resolve a host DRAM stage; an empty location
+        // here would let the sub-request plan staging again for the same
+        // device address. Fail closed.
+        if (!policy.empty() &&
+            ((local_mtype == MTYPE_TPU && policy[1].empty()) ||
+             (remote_mtype == MTYPE_TPU && policy[2].empty()))) {
+            LOG(WARNING) << "No host DRAM stage location for TPU transfer "
+                         << local << " -> " << remote
+                         << "; refusing to route device memory";
+            policy.clear();
+            return;
+        }
     }
     // XPU and MLU stage device memory through host DRAM. The local device
     // needs its copy transport; a host-only caller can delegate a peer's MLU
@@ -2677,8 +3387,9 @@ void TransferEngineImpl::findStagingPolicy(const Request& request,
           (local_mtype == MTYPE_XPU || remote_mtype == MTYPE_XPU)) ||
          ((local_mtype == MTYPE_MLU || remote_mtype == MTYPE_MLU) &&
           (local_mtype != MTYPE_MLU || transport_list_[MLU]))) &&
-        (transport_list_[RDMA] || transport_list_[FABRIC] ||
-         transport_list_[TCP] || transport_list_[HP_TCP])) {
+        (transport_list_[UBMEM] || transport_list_[RDMA] ||
+         transport_list_[FABRIC] || transport_list_[TCP] ||
+         transport_list_[HP_TCP])) {
         std::string local_stage, remote_stage;
         if (isGpuType(local_mtype)) {
             local_stage = topology_->findNearMem(local);
@@ -2802,7 +3513,8 @@ Status TransferEngineImpl::prepareSubmit(
         owner.staging_params = owner.route.staging_params;
         if (owner.request.target_id != LOCAL_SEGMENT_ID &&
             owner.staging_params.empty() &&
-            (owner.route.transport == TCP || owner.route.transport == HP_TCP)) {
+            (owner.route.transport == TCP || owner.route.transport == HP_TCP ||
+             owner.route.transport == UBMEM)) {
             findStagingPolicy(owner.request, owner.staging_params);
         }
         owner.staging = !owner.staging_params.empty() && staging_proxy_;
@@ -3037,7 +3749,17 @@ Status TransferEngineImpl::commitPreparedSubmit(Batch* batch,
                                       static_cast<TransportType>(type),
                                       attempt_start);
             }
-            auto status = transport->submitTransferTasks(sub_batch, requests);
+            // Reserve in-flight useraddr exclusion for every physical owner
+            // before the transport may hand user addresses to the kernel.
+            Status status = Status::OK();
+            for (const auto task_id : group) {
+                status = acquireTaskIoGuardTokens(
+                    batch->task_list[task_id],
+                    static_cast<TransportType>(type));
+                if (!status.ok()) break;
+            }
+            if (status.ok())
+                status = transport->submitTransferTasks(sub_batch, requests);
             if (!status.ok()) {
                 auto attempt_end = std::chrono::steady_clock::now();
                 // failure_stage must be marked in this first segment, before
@@ -3329,7 +4051,7 @@ Status TransferEngineImpl::dispatchQueuedOwner(QueueOwnerId owner_id) {
     }
 
     if (!route.staging_params.empty() || task.type == TCP ||
-        task.type == HP_TCP) {
+        task.type == HP_TCP || task.type == UBMEM) {
         auto staging_params = route.staging_params;
         if (task.request.target_id != LOCAL_SEGMENT_ID &&
             staging_params.empty())
@@ -3369,7 +4091,9 @@ Status TransferEngineImpl::dispatchQueuedOwner(QueueOwnerId owner_id) {
     }
     task.sub_task_id = sub_batch->size();
     startTransportAttempt(task, task.type, std::chrono::steady_clock::now());
-    auto status = transport->submitTransferTasks(sub_batch, {task.request});
+    auto status = acquireTaskIoGuardTokens(task, task.type);
+    if (status.ok())
+        status = transport->submitTransferTasks(sub_batch, {task.request});
     if (!status.ok()) {
         if (task.failure_stage < 0) task.failure_stage = 0;
         finishTransportAttempt(task, FAILED, std::chrono::steady_clock::now());
@@ -3760,7 +4484,9 @@ Status TransferEngineImpl::resubmitTransferTask(Batch* batch, size_t task_id) {
     task.sub_task_id = sub_batch->size();
     task.type = type;
     startTransportAttempt(task, type, std::chrono::steady_clock::now());
-    auto status = transport->submitTransferTasks(sub_batch, {task.request});
+    auto status = acquireTaskIoGuardTokens(task, type);
+    if (status.ok())
+        status = transport->submitTransferTasks(sub_batch, {task.request});
     if (!status.ok()) {
         if (task.failure_stage < 0) task.failure_stage = 0;
         finishTransportAttempt(task, FAILED, std::chrono::steady_clock::now());
@@ -3860,8 +4586,10 @@ Status TransferEngineImpl::pollTaskStatus(Batch* batch, size_t task_id,
 
         const auto retry_start = std::chrono::steady_clock::now();
         startTransportAttempt(task, HP_TCP, retry_start);
-        Status retried = transport->retryTransferTask(
-            sub_batch, task.sub_task_id, task.request);
+        Status retried = acquireTaskIoGuardTokens(task, HP_TCP);
+        if (retried.ok())
+            retried = transport->retryTransferTask(sub_batch, task.sub_task_id,
+                                                   task.request);
         if (!retried.ok()) {
             finishTransportAttempt(task, FAILED,
                                    std::chrono::steady_clock::now());
@@ -4443,6 +5171,11 @@ Status TransferEngineImpl::unlockStageBuffer(uint64_t addr) {
 void TransferEngineImpl::recordTaskCompletionMetrics(
     TaskInfo& task, TransferStatusEnum prev_status,
     TransferStatusEnum new_status) {
+    // Terminal transition of a physical owner: release in-flight I/O tokens
+    // regardless of TENT_METRICS_ENABLED so default builds never leak them.
+    if (prev_status == PENDING && new_status != PENDING && !task.derived) {
+        releaseTaskIoGuardTokens(task);
+    }
 #if TENT_METRICS_ENABLED
     if (prev_status == PENDING && new_status != PENDING && !task.derived) {
         // Queue settlement can observe a task that a submit-stage exhaustion
@@ -4612,6 +5345,10 @@ void TransferEngineImpl::startTransportAttempt(
 void TransferEngineImpl::finishTransportAttempt(
     TaskInfo& task, TransferStatusEnum status,
     std::chrono::steady_clock::time_point end_time) {
+    // The physical attempt is over (submit failure, failover, or terminal
+    // status observed from the transport): its buffers are no longer in
+    // kernel/transport use, so drop in-flight useraddr exclusion tokens.
+    releaseTaskIoGuardTokens(task);
     if (!task.attempt_active) return;
     task.attempt_active = false;
 #if TENT_METRICS_ENABLED
