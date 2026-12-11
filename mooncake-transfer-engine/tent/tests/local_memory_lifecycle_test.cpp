@@ -28,6 +28,9 @@
 #include "tent/runtime/transfer_engine_impl.h"
 #include "tent/runtime/transport.h"
 #include "tent/runtime/proxy_manager.h"
+#ifdef USE_UBMEM
+#include "tent/transport/ubmem/useraddr_guard.h"
+#endif
 
 #if defined(__linux__)
 namespace {
@@ -423,6 +426,49 @@ TEST(LocalMemoryLifecycle, RequiredFabricRegistrationIsNotBestEffort) {
         EXPECT_EQ(tcp->remove_calls, 3);
     }
 }
+
+#ifdef USE_UBMEM
+TEST(LocalMemoryLifecycle, PartialRegistrationKeepsGuardUntilRollbackSucceeds) {
+    struct PartialFabric : FabricRegistrationTransport {
+        PartialFabric() : FabricRegistrationTransport(Mode::kRegister) {}
+        Status addMemoryBuffer(std::vector<BufferDesc>& buffers,
+                               const MemoryOptions& options) override {
+            auto s = FabricRegistrationTransport::addMemoryBuffer(
+                buffers.front(), options);
+            if (!s.ok()) return s;
+            return Status::InternalError("injected partial registration");
+        }
+        Status removeMemoryBuffer(BufferDesc& desc) override {
+            if (tracksLocalBuffer(desc)) {
+                EXPECT_TRUE(
+                    ubmem::ProcessUserAddrGuard::instance().overlapsNonUbmem(
+                        desc.addr, desc.length));
+            }
+            return FabricRegistrationTransport::removeMemoryBuffer(desc);
+        }
+    };
+    auto config = makeConfig();
+    TransferEngineImpl engine(config);
+    auto fabric = std::make_shared<PartialFabric>();
+    engine.swapTransportForTest(FABRIC, fabric);
+    std::array<char, 256> first{}, second{};
+    MemoryOptions options;
+    options.type = FABRIC;
+    fabric->fail = true;
+    ASSERT_FALSE(engine
+                     .registerLocalMemory({first.data(), second.data()},
+                                          {first.size(), second.size()},
+                                          options)
+                     .ok());
+    auto& guard = ubmem::ProcessUserAddrGuard::instance();
+    EXPECT_TRUE(guard.overlapsNonUbmem((uint64_t)first.data(), first.size()));
+    EXPECT_FALSE(
+        guard.overlapsNonUbmem((uint64_t)second.data(), second.size()));
+    ASSERT_TRUE(engine.unregisterLocalMemory(first.data(), first.size()).ok());
+    EXPECT_FALSE(guard.overlapsNonUbmem((uint64_t)first.data(), first.size()));
+    EXPECT_TRUE(fabric->tracked.empty());
+}
+#endif
 
 TEST(LocalMemoryLifecycle, OptionalFabricSkipKeepsOtherTransports) {
     auto config = makeConfig();

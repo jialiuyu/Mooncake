@@ -60,6 +60,17 @@ class TransferEngineImplTestPeer {
                                   tent::BatchID batch_id) {
         return &engine.batchShard(batch_id) - engine.batch_shards_.data();
     }
+
+    static tent::SelectionResult planTransport(tent::TransferEngineImpl& engine,
+                                               const tent::Request& request) {
+        return engine.getTransportType(request);
+    }
+
+    static tent::Status updateLocalSegment(
+        tent::TransferEngineImpl& engine,
+        std::function<tent::Status(tent::SegmentDesc&)> fn) {
+        return engine.metadata_->segmentManager().updateLocal(std::move(fn));
+    }
 };
 
 namespace tent {
@@ -2024,6 +2035,229 @@ TEST(ProgressLockShard, RuntimeQueuePollAndFreeDoesNotDeadlock) {
 
     EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), buf.size()).ok());
 }
+
+class TargetRecordingFakeTransport : public FakeTransport {
+   public:
+    explicit TargetRecordingFakeTransport(TransportType self_type)
+        : FakeTransport(self_type) {}
+
+    void setDeviceCopyCaps() {
+        caps.dram_to_dram = false;
+        caps.dram_to_gpu = true;
+        caps.gpu_to_dram = true;
+    }
+
+    Status submitTransferTasks(
+        SubBatchRef batch, const std::vector<Request>& request_list) override {
+        for (const auto& req : request_list) {
+            if (req.target_id == LOCAL_SEGMENT_ID) {
+                local_submit_calls.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                remote_submit_calls.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        return FakeTransport::submitTransferTasks(batch, request_list);
+    }
+
+    std::atomic<int> local_submit_calls{0};
+    std::atomic<int> remote_submit_calls{0};
+};
+
+TEST(ProxyManager, CrossStagePreservesOuterSelectedUbMemTransport) {
+    auto cfg_init = makeMinimalP2PConfig();
+    cfg_init->set("metadata_servers", "P2PHANDSHAKE");
+    auto cfg_target = makeMinimalP2PConfig();
+    cfg_target->set("metadata_servers", "P2PHANDSHAKE");
+
+    TransferEngineImpl target(cfg_target);
+    TransferEngineImpl initiator(cfg_init);
+    ASSERT_TRUE(target.available());
+    ASSERT_TRUE(initiator.available());
+
+    auto target_tcp = std::make_shared<TargetRecordingFakeTransport>(TCP);
+    auto target_ubmem = std::make_shared<TargetRecordingFakeTransport>(UBMEM);
+    auto init_tcp = std::make_shared<TargetRecordingFakeTransport>(TCP);
+    auto init_ubmem = std::make_shared<TargetRecordingFakeTransport>(UBMEM);
+
+    std::string target_seg = target.getSegmentName();
+    std::string init_seg = initiator.getSegmentName();
+    ASSERT_TRUE(target_tcp->install(target_seg, nullptr, nullptr).ok());
+    ASSERT_TRUE(target_ubmem->install(target_seg, nullptr, nullptr).ok());
+    ASSERT_TRUE(init_tcp->install(init_seg, nullptr, nullptr).ok());
+    ASSERT_TRUE(init_ubmem->install(init_seg, nullptr, nullptr).ok());
+    target.swapTransportForTest(TCP, target_tcp);
+    target.swapTransportForTest(UBMEM, target_ubmem);
+    initiator.swapTransportForTest(TCP, init_tcp);
+    initiator.swapTransportForTest(UBMEM, init_ubmem);
+
+    constexpr size_t kBufLen = 128;
+    std::vector<uint8_t> source(kBufLen, 0x33);
+    std::vector<uint8_t> remote_buf(kBufLen, 0x00);
+    ASSERT_TRUE(
+        initiator.registerLocalMemory(source.data(), source.size()).ok());
+    ASSERT_TRUE(
+        target.registerLocalMemory(remote_buf.data(), remote_buf.size()).ok());
+    // Put TCP BEFORE UBMEM in target's transport list so an unhinted inner
+    // lookup in legacy mode would pick TCP instead of UBMEM.
+    ASSERT_TRUE(
+        TransferEngineImplTestPeer::updateLocalSegment(
+            target,
+            [&](SegmentDesc& seg) {
+                auto& bufs = std::get<MemorySegmentDesc>(seg.detail).buffers;
+                for (auto& b : bufs) {
+                    if (b.addr == reinterpret_cast<uint64_t>(remote_buf.data())) {
+                        b.transports = {TCP, UBMEM};
+                    }
+                }
+                return Status::OK();
+            })
+            .ok());
+
+    SegmentID peer_id = 0;
+    ASSERT_TRUE(initiator.openSegment(peer_id, target.getSegmentName()).ok());
+    ASSERT_NE(peer_id, LOCAL_SEGMENT_ID);
+
+    {
+        ProxyManager manager(&initiator, 64, 2);
+        TaskInfo task;
+        task.type = UBMEM;
+        task.staging = true;
+        task.request.opcode = Request::WRITE;
+        task.request.source = source.data();
+        task.request.target_id = peer_id;
+        task.request.target_offset =
+            reinterpret_cast<uint64_t>(remote_buf.data());
+        task.request.length = kBufLen;
+        task.request.transport_hint = UNSPEC;
+        const std::vector<std::string> params = {"", kWildcardLocation, ""};
+
+        ASSERT_TRUE(manager.submit(&task, 0, params).ok());
+        EXPECT_EQ(waitForStagingTerminal(manager, task).s, COMPLETED);
+    }
+
+    EXPECT_GE(init_ubmem->remote_submit_calls.load(), 2);
+    EXPECT_EQ(init_tcp->remote_submit_calls.load(), 0);
+
+    ASSERT_TRUE(initiator.closeSegment(peer_id).ok());
+    EXPECT_TRUE(
+        initiator.unregisterLocalMemory(source.data(), source.size()).ok());
+    EXPECT_TRUE(
+        target.unregisterLocalMemory(remote_buf.data(), remote_buf.size())
+            .ok());
+}
+
+class UbMemStagingRouting : public ::testing::TestWithParam<bool> {};
+
+TEST_P(UbMemStagingRouting,
+       TpuRemoteStagingSelectsUbMemAndPropagatesInDirectAndQueuedModes) {
+    auto cfg_init = makeMinimalP2PConfig();
+    cfg_init->set("metadata_servers", "P2PHANDSHAKE");
+    cfg_init->set("enable_runtime_queue", GetParam());
+
+    auto cfg_target = makeMinimalP2PConfig();
+    cfg_target->set("metadata_servers", "P2PHANDSHAKE");
+
+    TransferEngineImpl target(cfg_target);
+    TransferEngineImpl initiator(cfg_init);
+    ASSERT_TRUE(target.available());
+    ASSERT_TRUE(initiator.available());
+
+    auto target_tpu = std::make_shared<TargetRecordingFakeTransport>(TPU);
+    target_tpu->setDeviceCopyCaps();
+    auto target_tcp = std::make_shared<TargetRecordingFakeTransport>(TCP);
+    auto target_ubmem = std::make_shared<TargetRecordingFakeTransport>(UBMEM);
+
+    auto init_tpu = std::make_shared<TargetRecordingFakeTransport>(TPU);
+    init_tpu->setDeviceCopyCaps();
+    auto init_tcp = std::make_shared<TargetRecordingFakeTransport>(TCP);
+    auto init_ubmem = std::make_shared<TargetRecordingFakeTransport>(UBMEM);
+
+    std::string target_seg = target.getSegmentName();
+    std::string init_seg = initiator.getSegmentName();
+    ASSERT_TRUE(target_tpu->install(target_seg, nullptr, nullptr).ok());
+    ASSERT_TRUE(target_tcp->install(target_seg, nullptr, nullptr).ok());
+    ASSERT_TRUE(target_ubmem->install(target_seg, nullptr, nullptr).ok());
+    ASSERT_TRUE(init_tpu->install(init_seg, nullptr, nullptr).ok());
+    ASSERT_TRUE(init_tcp->install(init_seg, nullptr, nullptr).ok());
+    ASSERT_TRUE(init_ubmem->install(init_seg, nullptr, nullptr).ok());
+    target.swapTransportForTest(TPU, target_tpu);
+    target.swapTransportForTest(TCP, target_tcp);
+    target.swapTransportForTest(UBMEM, target_ubmem);
+    initiator.swapTransportForTest(TPU, init_tpu);
+    initiator.swapTransportForTest(TCP, init_tcp);
+    initiator.swapTransportForTest(UBMEM, init_ubmem);
+
+    constexpr size_t kBufLen = 128;
+    std::vector<uint8_t> local_cpu_buf(kBufLen, 0x5A);
+    std::vector<uint8_t> remote_tpu_buf(kBufLen, 0x00);
+
+    // Local CPU buffer registered with kLocalReadWrite (no UBMEM tag required
+    // on initiator host buffer).
+    ASSERT_TRUE(initiator
+                    .registerLocalMemory(local_cpu_buf.data(),
+                                         local_cpu_buf.size(), kLocalReadWrite)
+                    .ok());
+
+    // Advertise a synthetic remote TPU buffer + CPU/TPU topology on target.
+    ASSERT_TRUE(
+        TransferEngineImplTestPeer::updateLocalSegment(
+            target,
+            [&](SegmentDesc& seg) -> Status {
+                auto& mem = std::get<MemorySegmentDesc>(seg.detail);
+                CHECK_STATUS(mem.topology.parse(
+                    R"({"mems":[{"name":"cpu:0","type":0,"numa_node":0},)"
+                    R"({"name":"tpu:0","type":4,"numa_node":0}]})"));
+                BufferDesc tpu_desc{};
+                tpu_desc.addr =
+                    reinterpret_cast<uint64_t>(remote_tpu_buf.data());
+                tpu_desc.length = remote_tpu_buf.size();
+                tpu_desc.location = "tpu:0";
+                tpu_desc.permission = kGlobalReadWrite;
+                tpu_desc.transports = {TPU};
+                mem.buffers.push_back(std::move(tpu_desc));
+                return Status::OK();
+            })
+            .ok());
+
+    SegmentID peer_id = 0;
+    ASSERT_TRUE(initiator.openSegment(peer_id, target.getSegmentName()).ok());
+    ASSERT_NE(peer_id, LOCAL_SEGMENT_ID);
+
+    Request req{};
+    req.opcode = Request::WRITE;
+    req.source = local_cpu_buf.data();
+    req.target_id = peer_id;
+    req.target_offset = reinterpret_cast<uint64_t>(remote_tpu_buf.data());
+    req.length = kBufLen;
+    req.transport_hint = UNSPEC;
+
+    // 1. planTransport() must detect TPU staging and select UBMEM.
+    auto planned = TransferEngineImplTestPeer::planTransport(initiator, req);
+    EXPECT_EQ(planned.transport, UBMEM);
+    ASSERT_EQ(planned.staging_params.size(), 3u);
+    EXPECT_EQ(planned.staging_params[1], "");
+    EXPECT_EQ(planned.staging_params[2], "cpu:0");
+
+    // 2. End-to-end submit (direct & runtime-queue) must stage over UBMEM and
+    // invoke target's remote TPU copy without falling back to TCP.
+    BatchID batch = initiator.allocateBatch(1);
+    ASSERT_NE(batch, (BatchID)0);
+    ASSERT_TRUE(initiator.submitTransfer(batch, {req}).ok());
+    ASSERT_TRUE(initiator.waitTransferCompletion(batch).ok());
+
+    EXPECT_GE(init_ubmem->remote_submit_calls.load(), 1);
+    EXPECT_EQ(init_tcp->remote_submit_calls.load(), 0);
+    EXPECT_GE(target_tpu->local_submit_calls.load(), 1);
+
+    ASSERT_TRUE(initiator.closeSegment(peer_id).ok());
+    EXPECT_TRUE(
+        initiator
+            .unregisterLocalMemory(local_cpu_buf.data(), local_cpu_buf.size())
+            .ok());
+}
+
+INSTANTIATE_TEST_SUITE_P(DirectAndRuntimeQueue, UbMemStagingRouting,
+                         ::testing::Bool());
 
 }  // namespace
 }  // namespace tent

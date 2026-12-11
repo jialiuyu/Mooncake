@@ -659,6 +659,65 @@ if(USE_UB)
   endif()
 endif()
 
+if(USE_UBMEM)
+  add_executable(
+    tent_ubmem_core_test
+    ubmem_core_test.cpp ../src/transport/ubmem/metadata.cpp
+    ../src/transport/ubmem/obmm_adapter.cpp
+    ubmem_mock/loopback_obmm_adapter.cpp)
+  target_link_libraries(
+    tent_ubmem_core_test PRIVATE tent_common ${CMAKE_DL_LIBS} rt gtest
+                                 gtest_main)
+  target_include_directories(
+    tent_ubmem_core_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include
+                                 ${CMAKE_CURRENT_SOURCE_DIR}/ubmem_mock)
+  target_compile_definitions(tent_ubmem_core_test
+                             PRIVATE TENT_UBMEM_MOCK_ADAPTER=1)
+  add_library(tent_test_libobmm SHARED ubmem_mock/native_obmm_stub.cpp)
+  add_dependencies(tent_ubmem_core_test tent_test_libobmm)
+  target_compile_definitions(
+    tent_ubmem_core_test
+    PRIVATE TENT_TEST_LIBOBMM="$<TARGET_FILE:tent_test_libobmm>")
+  add_test(NAME tent_ubmem_core_test COMMAND tent_ubmem_core_test)
+
+  add_executable(tent_ubmem_teardown_test ubmem_teardown_test.cpp)
+  if(NOT USE_UBMEM_MOCK)
+    target_sources(tent_ubmem_teardown_test
+                   PRIVATE ubmem_mock/loopback_obmm_adapter.cpp)
+  endif()
+  target_link_libraries(
+    tent_ubmem_teardown_test PRIVATE tent_link_group ${CMAKE_DL_LIBS} rt gtest
+                                     gtest_main)
+  target_include_directories(
+    tent_ubmem_teardown_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include
+                                     ${CMAKE_CURRENT_SOURCE_DIR}/ubmem_mock)
+  target_compile_definitions(tent_ubmem_teardown_test
+                             PRIVATE TENT_UBMEM_MOCK_ADAPTER=1)
+  add_test(NAME tent_ubmem_teardown_test COMMAND tent_ubmem_teardown_test)
+
+  # Engine-level UB.MEM run on the test-only loopback OBMM adapter.
+  if(USE_UBMEM_MOCK)
+    add_executable(tent_ubmem_loopback_engine_test
+                   ubmem_loopback_engine_test.cpp)
+    target_link_libraries(tent_ubmem_loopback_engine_test
+                          PRIVATE gtest gtest_main tent_link_group)
+    if(TARGET asio_shared)
+      target_link_libraries(tent_ubmem_loopback_engine_test PRIVATE asio_shared)
+    endif()
+    target_include_directories(
+      tent_ubmem_loopback_engine_test
+      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include
+              ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+              ${TENT_REPOSITORY_ROOT}/mooncake-common/include
+              ${CMAKE_CURRENT_SOURCE_DIR}/ubmem_mock)
+    add_test(NAME tent_ubmem_loopback_engine_test
+             COMMAND tent_ubmem_loopback_engine_test)
+    set_tests_properties(
+      tent_ubmem_loopback_engine_test
+      PROPERTIES ENVIRONMENT "MC_TENT_UBMEM_MOCK=1" TIMEOUT 120)
+  endif()
+endif()
+
 # End-to-end failover test: drives real TransferEngineImpl with
 # FaultProxyTransport-wrapped fakes to exercise resubmitTransferTask.
 add_executable(tent_engine_failover_e2e_test engine_failover_e2e_test.cpp)
