@@ -176,6 +176,23 @@ else()
   message(STATUS "Uring: Disabled")
 endif()
 
+# UB.MEM (OBMM): propagate USE_UBMEM through tent_interface so both top-level
+# builds and standalone `-S mooncake-transfer-engine/tent -DUSE_UBMEM=ON`
+# builds compile transport_loader.cpp and transfer_engine_impl.cpp with
+# USE_UBMEM enabled.
+if(USE_UBMEM)
+  message(STATUS "UB.MEM (OBMM): Enabled")
+  target_compile_definitions(tent_interface INTERFACE USE_UBMEM)
+  if(NOT OBMM_INCLUDE_DIR)
+    find_path(
+      OBMM_INCLUDE_DIR libobmm.h
+      HINTS /usr/include /usr/local/include
+      PATH_SUFFIXES include)
+  endif()
+else()
+  message(STATUS "UB.MEM (OBMM): Disabled")
+endif()
+
 # Configure diagnostics only after optional local capabilities have been
 # detected. The resulting library is deliberately independent of tent_interface
 # so the CLI cannot initialize transports or device runtimes.
@@ -241,6 +258,7 @@ foreach(
   tent_xport_hp_tcp
   tent_xport_hp_tcp_core
   tent_xport_ub
+  tent_xport_ubmem
   tent_xport_ascend_direct
   tent_xport_sunrise_link
   tent_xport_tpu

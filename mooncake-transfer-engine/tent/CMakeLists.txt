@@ -1,11 +1,32 @@
 cmake_minimum_required(VERSION 3.16)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-  project(mc_tent LANGUAGES CXX)
+  project(mc_tent LANGUAGES C CXX)
+  set(CMAKE_CXX_STANDARD 20)
+  set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+  include(../../mooncake-common/FindGLOG.cmake)
+  if(NOT TARGET yalantinglibs::yalantinglibs)
+    include(../../mooncake-common/FindYLT.cmake)
+  endif()
   include(../../cmake/Dependencies.cmake)
   mooncake_provide_liburing()
   mooncake_provide_hiredis()
+endif()
+
+if(NOT TARGET Mooncake::cli11)
+  include(../../cmake/Dependencies.cmake)
   mooncake_provide_cli11()
+endif()
+
+# The RPC object uses the common client I/O context directly. An embedding
+# project can supply the existing target; otherwise build that library here.
+if(NOT TARGET mooncake_common)
+  if(NOT TARGET JsonCpp::JsonCpp)
+    include(../../mooncake-common/FindJsonCpp.cmake)
+  endif()
+  set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+  add_subdirectory(../../mooncake-common/src mooncake-common EXCLUDE_FROM_ALL)
+  target_compile_features(mooncake_common PUBLIC cxx_std_20)
 endif()
 
 if(BUILD_UNIT_TESTS AND NOT TARGET gtest)
@@ -28,6 +49,9 @@ endif()
 # path). Declared at the top level so it is discoverable; the actual compile
 # definition is applied in tent/src/metrics/CMakeLists.txt.
 option(TENT_METRICS_ENABLED "Enable TENT metrics collection" OFF)
+option(USE_UBMEM "Enable UB.MEM (OBMM) transport" OFF)
+option(USE_UBMEM_MOCK "Enable test-only loopback mock OBMM adapter for UB.MEM"
+       OFF)
 
 set(TENT_REPOSITORY_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 execute_process(

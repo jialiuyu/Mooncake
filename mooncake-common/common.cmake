@@ -121,6 +121,14 @@ option(
 if(USE_UB_MOCK AND NOT USE_UB)
   message(FATAL_ERROR "USE_UB_MOCK requires USE_UB=ON")
 endif()
+option(USE_UBMEM "option for using TENT UB.MEM (OBMM) transport" OFF)
+option(
+  USE_UBMEM_MOCK
+  "test-only: build TENT UBMEM with a loopback/POSIX-shm OBMM adapter, enabled at runtime by MC_TENT_UBMEM_MOCK=1; never use in production builds"
+  OFF)
+if(USE_UBMEM_MOCK AND NOT USE_UBMEM)
+  message(FATAL_ERROR "USE_UBMEM_MOCK requires USE_UBMEM=ON")
+endif()
 option(USE_SUNRISE
        "option for enabling gpu features for Sunrise GPU with Tang runtime" OFF)
 option(USE_ENFLAME
@@ -158,6 +166,20 @@ if(USE_UB)
   add_compile_definitions(USE_UB)
   message(STATUS "ub transport is enabled")
   include(${CMAKE_CURRENT_LIST_DIR}/FindUrma.cmake)
+endif()
+
+if(USE_UBMEM)
+  add_compile_definitions(USE_UBMEM)
+  message(STATUS "ubmem (OBMM) transport is enabled")
+  find_path(
+    OBMM_INCLUDE_DIR libobmm.h
+    HINTS /usr/include /usr/local/include
+    PATH_SUFFIXES include)
+  if(OBMM_INCLUDE_DIR)
+    message(STATUS "Found OBMM headers: ${OBMM_INCLUDE_DIR}")
+  else()
+    message(STATUS "OBMM headers not found; using built-in ABI compat layer with runtime dlopen")
+  endif()
 endif()
 
 if(USE_EFA)

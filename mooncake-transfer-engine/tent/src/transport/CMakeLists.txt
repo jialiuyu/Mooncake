@@ -13,6 +13,7 @@ add_subdirectory(tpu)
 add_subdirectory(xpu)
 add_subdirectory(mlu)
 add_subdirectory(ub)
+add_subdirectory(ubmem)
 add_subdirectory(mpcomm)
 add_subdirectory(hylink)
 add_subdirectory(fabric)
@@ -31,6 +32,7 @@ foreach(
   tent_xport_tcp
   tent_xport_hp_tcp
   tent_xport_ub
+  tent_xport_ubmem
   tent_xport_ascend_direct
   tent_xport_sunrise_link
   tent_xport_tpu

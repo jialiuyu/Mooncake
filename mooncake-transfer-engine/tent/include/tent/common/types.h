@@ -63,6 +63,7 @@ enum TransportType : int {
     FABRIC,
     MLU,
     MEMFABRIC,
+    UBMEM,
     // Sentinel: must remain the last enumerator.
     kNumTransportTypes,
 };
@@ -114,6 +115,8 @@ inline const char* transportTypeName(TransportType type) {
             return "fabric";
         case MEMFABRIC:
             return "memfabric";
+        case UBMEM:
+            return "ubmem";
         case kNumTransportTypes:
             return "unknown";
     }
@@ -140,6 +143,7 @@ inline TransportType parseTransportType(const std::string& str) {
     if (str == "hylink") return HYLINK;
     if (str == "fabric") return FABRIC;
     if (str == "memfabric") return MEMFABRIC;
+    if (str == "ubmem") return UBMEM;
     return UNSPEC;
 }
 

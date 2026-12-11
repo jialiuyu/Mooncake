@@ -281,6 +281,7 @@ TEST(TransportSelectorTest, TransportTypeNameMapping) {
     EXPECT_STREQ(transportTypeName(MPCOMM), "mpcomm");
     EXPECT_STREQ(transportTypeName(HP_TCP), "hp_tcp");
     EXPECT_STREQ(transportTypeName(MEMFABRIC), "memfabric");
+    EXPECT_STREQ(transportTypeName(UBMEM), "ubmem");
 }
 
 TEST(TransportSelectorTest, ParseTransportType) {
@@ -298,6 +299,7 @@ TEST(TransportSelectorTest, ParseTransportType) {
     EXPECT_EQ(parseTransportType("mpcomm"), MPCOMM);
     EXPECT_EQ(parseTransportType("hp_tcp"), HP_TCP);
     EXPECT_EQ(parseTransportType("memfabric"), MEMFABRIC);
+    EXPECT_EQ(parseTransportType("ubmem"), UBMEM);
     EXPECT_EQ(parseTransportType("unknown"), UNSPEC);
 }
 
@@ -327,7 +329,8 @@ TEST(TransportTypeTest, WireValuesRemainStableWithXpuAppended) {
     EXPECT_EQ(static_cast<int>(FABRIC), 16);
     EXPECT_EQ(static_cast<int>(MLU), 17);
     EXPECT_EQ(static_cast<int>(MEMFABRIC), 18);
-    EXPECT_EQ(static_cast<int>(kNumTransportTypes), 19);
+    EXPECT_EQ(static_cast<int>(UBMEM), 19);
+    EXPECT_EQ(static_cast<int>(kNumTransportTypes), 20);
 }
 
 // MPComm is appended after UB, so it takes wire value 12. The same integer is
@@ -364,6 +367,14 @@ TEST(TransportTypeTest, XpuWireValueMatchesCApiAndRoundTrips) {
     EXPECT_EQ(c_to_transport_hint(TRANSPORT_XPU), XPU);
     EXPECT_STREQ(transportTypeName(XPU), "xpu");
     EXPECT_EQ(parseTransportType("xpu"), XPU);
+}
+
+TEST(TransportTypeTest, UbmemWireValueMatchesCApiAndRoundTrips) {
+    EXPECT_EQ(static_cast<int>(UBMEM), 19);
+    EXPECT_EQ(TRANSPORT_UBMEM, static_cast<int>(UBMEM));
+    EXPECT_EQ(c_to_transport_hint(TRANSPORT_UBMEM), UBMEM);
+    EXPECT_STREQ(transportTypeName(UBMEM), "ubmem");
+    EXPECT_EQ(parseTransportType("ubmem"), UBMEM);
 }
 
 // Topology::NicType is serialized as an integer. These values are therefore a
