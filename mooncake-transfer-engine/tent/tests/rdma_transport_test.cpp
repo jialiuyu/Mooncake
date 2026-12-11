@@ -2729,6 +2729,7 @@ struct FakeMrVerbs {
     int reg_dmabuf_calls = 0;
     int dereg_calls = 0;
     bool fail_dmabuf_reg = false;
+    bool fail_next_dereg = false;
     uint64_t last_offset = 0;
     size_t last_length = 0;
     uint64_t last_iova = 0;
@@ -2764,7 +2765,7 @@ ibv_mr* fakeRegDmabufMr(ibv_pd*, uint64_t offset, size_t length, uint64_t iova,
 
 int fakeDeregMr(ibv_mr*) {
     ++fake_mr.dereg_calls;
-    return 0;
+    return std::exchange(fake_mr.fail_next_dereg, false) ? EBUSY : 0;
 }
 
 // A context enabled on a placeholder device with the fake MR verbs and an
@@ -2806,6 +2807,34 @@ class RdmaContextDmabufTest : public ::testing::Test {
     std::shared_ptr<RdmaParams> params_;
     std::vector<char> host_buffer_ = std::vector<char>(4096);
 };
+
+TEST_F(RdmaContextDmabufTest, FailedDeregistrationRetainsMrUntilRetry) {
+    auto mr = context_->registerMemReg(host_buffer_.data(), 1024,
+                                       IBV_ACCESS_LOCAL_WRITE);
+    ASSERT_NE(mr, nullptr);
+    fake_mr.fail_next_dereg = true;
+    EXPECT_NE(context_->unregisterMemReg(mr), 0);
+    EXPECT_EQ(RdmaContextTestPeer::mrCount(*context_), 1u);
+    EXPECT_EQ(context_->unregisterMemReg(mr), 0);
+    EXPECT_EQ(RdmaContextTestPeer::mrCount(*context_), 0u);
+}
+
+TEST_F(RdmaContextDmabufTest, WarmupRetainsRangeUntilNativeCleanup) {
+    int held = 0;
+    fake_mr.fail_next_dereg = true;
+    EXPECT_EQ(context_->warmupMrRegistration(host_buffer_.data(), 1024,
+                                             [&] {
+                                                 ++held;
+                                                 return [&] { --held; };
+                                             }),
+              kMrWarmupCleanupFailed);
+    EXPECT_EQ(held, 1);
+    fake_mr.fail_next_dereg = true;
+    EXPECT_FALSE(context_->retryWarmupCleanup());
+    EXPECT_EQ(held, 1);
+    EXPECT_TRUE(context_->retryWarmupCleanup());
+    EXPECT_EQ(held, 0);
+}
 
 TEST_F(RdmaContextDmabufTest, ExportableMemoryUsesDmabufRegistration) {
     int fd = openFd();
@@ -6245,6 +6274,7 @@ struct FakeMrVerbs {
     // Registrations the fake refuses: NIC index, and either any address
     // (nullptr) or one specific buffer.
     std::atomic<int> fail_nic{-1};
+    std::atomic<int> fail_dereg_nic{-1};
     void* fail_addr = nullptr;
 
     int nicOf(ibv_pd* p) const { return p == &pd[0] ? 0 : 1; }
@@ -6290,8 +6320,9 @@ ibv_mr* fakeRegDmabufMr(ibv_pd* pd, uint64_t offset, size_t length,
 }
 
 int fakeDeregMr(ibv_mr* mr) {
-    fake_mr.dereg_calls[fake_mr.nicOf(mr)]++;
-    return 0;
+    const auto nic = fake_mr.nicOf(mr);
+    fake_mr.dereg_calls[nic]++;
+    return fake_mr.fail_dereg_nic.load() == nic ? EBUSY : 0;
 }
 
 class RdmaBufferRegistrationTest : public ::testing::Test {
@@ -6499,6 +6530,34 @@ TEST_F(RdmaBufferRegistrationTest,
     ASSERT_EQ(desc.rkey.size(), 2u);
     EXPECT_NE(desc.rkey[0], 0u);
     EXPECT_NE(desc.rkey[1], 0u);
+}
+
+TEST_F(RdmaBufferRegistrationTest, RetriesOnlyUnretiredNicRegistrations) {
+    auto desc = describe(buffer_a_, sizeof(buffer_a_));
+    ASSERT_TRUE(manager_.addBuffer(desc, options_).ok());
+    fake_mr.fail_dereg_nic = 1;
+    EXPECT_FALSE(manager_.removeBuffer(desc).ok());
+    EXPECT_TRUE(manager_.hasBuffer(desc));
+    EXPECT_EQ(RdmaContextTestPeer::mrCount(*contexts_[0]), 0u);
+    EXPECT_EQ(RdmaContextTestPeer::mrCount(*contexts_[1]), 1u);
+    fake_mr.fail_dereg_nic = -1;
+    EXPECT_TRUE(manager_.removeBuffer(desc).ok());
+    EXPECT_FALSE(manager_.hasBuffer(desc));
+    EXPECT_EQ(fake_mr.dereg_calls[0].load(), 1);
+    EXPECT_EQ(fake_mr.dereg_calls[1].load(), 2);
+}
+
+TEST_F(RdmaBufferRegistrationTest,
+       PartialNicRegistrationRetainsFailedRollback) {
+    auto desc = describe(buffer_a_, sizeof(buffer_a_));
+    fake_mr.fail_nic = 1;
+    fake_mr.fail_dereg_nic = 0;
+    EXPECT_FALSE(manager_.addBuffer(desc, options_).ok());
+    EXPECT_TRUE(manager_.hasBuffer(desc));
+    fake_mr.fail_dereg_nic = -1;
+    EXPECT_TRUE(manager_.removeBuffer(desc).ok());
+    EXPECT_FALSE(manager_.hasBuffer(desc));
+    EXPECT_EQ(RdmaContextTestPeer::mrCount(*contexts_[0]), 0u);
 }
 
 TEST_F(RdmaBufferRegistrationTest, ABatchWithOneFailureRegistersNothing) {

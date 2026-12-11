@@ -130,7 +130,9 @@ class RdmaContext {
     // Warm up RDMA MR registration by temporarily registering/deregistering.
     // This targets RDMA driver-side pinning/metadata and differs from CPU
     // prefault (madvise/mlock/touch) used before NUMA probing.
-    int warmupMrRegistration(void *addr, size_t length);
+    int warmupMrRegistration(void *addr, size_t length,
+                             const Transport::RetainWarmupRange &retain = {});
+    bool retryWarmupCleanup();
 
     int unregisterMemReg(MemReg id);
 
@@ -252,7 +254,8 @@ class RdmaContext {
     // Release every resource currently owned by this context. This is
     // intentionally state-independent so it can clean up a partially completed
     // enable() and can safely be retried.
-    void cleanupResources();
+    bool cleanupResources();
+    bool mr_cleanup_failed_ = false;
 
    private:
     // initialized during ctor, will never be changed during the context's
@@ -298,6 +301,9 @@ class RdmaContext {
     // unregisterMemReg must not madvise() their range. Guarded by
     // mr_set_mutex_.
     std::unordered_set<ibv_mr *> dmabuf_mr_set_;
+    // A failed deregistration still owns its MR. Release the process range
+    // only after verbs confirms retirement, including during device teardown.
+    std::unordered_map<ibv_mr *, Transport::ReleaseWarmupRange> pending_warmup_;
     DmabufExporter dmabuf_exporter_;
 
     std::shared_ptr<EndpointStore> endpoint_store_;

@@ -467,8 +467,13 @@ Status RdmaTransport::uninstall() {
             orphan_slices_.clear();
             orphans_pending_.store(false, std::memory_order_release);
         }
+        CHECK_STATUS(local_buffer_manager_.clear());
+        for (auto& context : context_set_) {
+            if (context && !context->retryWarmupCleanup())
+                return Status::RdmaError(
+                    "Temporary RDMA MRs still registered" LOC_MARK);
+        }
         metadata_.reset();
-        local_buffer_manager_.clear();
         context_set_.clear();
         context_name_lookup_.clear();
         installed_ = false;
@@ -760,14 +765,23 @@ Status RdmaTransport::getNicLoadStats(std::vector<NicLoadStats>& stats) const {
 }
 
 bool RdmaTransport::warmupMemory(void* addr, size_t length) {
-    if (length < kMrWarmupMinBytes) return false;
+    bool pinned = false;
+    (void)warmupMemoryChecked(addr, length, pinned, {});
+    return pinned;
+}
+
+Status RdmaTransport::warmupMemoryChecked(void* addr, size_t length,
+                                          bool& pinned,
+                                          const RetainWarmupRange& retain) {
+    pinned = false;
+    if (length < kMrWarmupMinBytes) return Status::OK();
     // Warm-up is a plain ibv_reg_mr; device memory has no host pages.
     const auto memory_type = Platform::getLoader().getMemoryType(addr);
     if (memory_type == MTYPE_XPU || memory_type == MTYPE_MLU ||
         memory_type == MTYPE_CUDA)
-        return false;
+        return Status::OK();
     unsigned hwc = std::thread::hardware_concurrency();
-    if (hwc < 4) return false;
+    if (hwc < 4) return Status::OK();
     RdmaContext* warmup_ctx = nullptr;
     for (auto& ctx : context_set_) {
         if (ctx && ctx->status() == RdmaContext::DEVICE_ENABLED) {
@@ -775,15 +789,20 @@ bool RdmaTransport::warmupMemory(void* addr, size_t length) {
             break;
         }
     }
-    if (!warmup_ctx) return false;
-    int ret = warmupMrRegistrationParallel(warmup_ctx, addr, length);
+    if (!warmup_ctx) return Status::OK();
+    (void)warmup_ctx->retryWarmupCleanup();
+    int ret = warmupMrRegistrationParallel(warmup_ctx, addr, length, retain);
+    if (ret == kMrWarmupCleanupFailed)
+        return Status::RdmaError(
+            "Temporary RDMA MR remains registered" LOC_MARK);
     if (ret != 0) {
         LOG(WARNING) << "MR warm-up failed (rc=" << ret
                      << "), falling back to cold registration";
-        return false;
+        return Status::OK();
     }
     VLOG(1) << "MR warm-up succeeded for " << length << " bytes";
-    return true;
+    pinned = true;
+    return Status::OK();
 }
 
 Status RdmaTransport::addMemoryBuffer(BufferDesc& desc,

@@ -95,6 +95,7 @@ class LocalBufferManager {
     Status addBuffer(std::vector<BufferDesc> &desc_list,
                      const MemoryOptions &options);
 
+    bool hasBuffer(const BufferDesc &desc) const;
     Status removeBuffer(BufferDesc &desc);
 
     Status addDevice(RdmaContext *context);
@@ -109,11 +110,12 @@ class LocalBufferManager {
 
     struct BufferEntryForRdma {
         MemoryOptions options;
+        bool retiring = false;
         std::unordered_map<RdmaContext *, void *> mem_reg_map;
     };
 
    private:
-    RWSpinlock lock_;
+    mutable RWSpinlock lock_;
     std::vector<RdmaContext *> context_list_;
     std::map<AddressRange, BufferEntryForRdma> buffer_list_;
     std::shared_ptr<Topology> topology_;
@@ -124,8 +126,10 @@ extern const size_t kMrWarmupMinBytes;
 
 // Parallel MR warm-up: split buffer into chunks, temp register/deregister
 // each chunk to trigger RDMA driver page pinning.
-int warmupMrRegistrationParallel(RdmaContext *context, void *addr,
-                                 size_t length);
+inline constexpr int kMrWarmupCleanupFailed = -2;
+int warmupMrRegistrationParallel(
+    RdmaContext *context, void *addr, size_t length,
+    const Transport::RetainWarmupRange &retain = {});
 
 }  // namespace tent
 }  // namespace mooncake

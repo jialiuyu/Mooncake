@@ -165,6 +165,17 @@ class Transport {
     // prefault). Default: no-op, returns false.
     virtual bool warmupMemory(void* addr, size_t length) { return false; }
 
+    // A backend that cannot release a temporary registration retains its
+    // range until native cleanup succeeds. A cold registration remains a
+    // normal fallback when no temporary MR was acquired.
+    using ReleaseWarmupRange = std::function<void()>;
+    using RetainWarmupRange = std::function<ReleaseWarmupRange()>;
+    virtual Status warmupMemoryChecked(void* addr, size_t length, bool& pinned,
+                                       const RetainWarmupRange&) {
+        pinned = warmupMemory(addr, length);
+        return Status::OK();
+    }
+
     virtual Status addMemoryBuffer(BufferDesc& desc,
                                    const MemoryOptions& options) {
         return Status::NotImplemented(

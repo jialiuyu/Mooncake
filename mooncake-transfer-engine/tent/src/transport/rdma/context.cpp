@@ -308,9 +308,15 @@ RdmaContext::RdmaContext(RdmaTransport& transport)
 }
 
 RdmaContext::~RdmaContext() {
-    if (disable())
-        LOG(FATAL)
-            << "Cannot destroy RDMA context with live endpoint resources";
+    if (disable()) {
+        if (mr_cleanup_failed_) {
+            LOG(ERROR)
+                << "Retaining native RDMA resources after MR cleanup failure";
+        } else {
+            LOG(FATAL)
+                << "Cannot destroy RDMA context with live endpoint resources";
+        }
+    }
 }
 
 int RdmaContext::construct(const std::string& device_name,
@@ -461,20 +467,26 @@ int RdmaContext::disable() {
         return -1;
     }
 
-    cleanupResources();
+    mr_cleanup_failed_ = !cleanupResources();
+    if (mr_cleanup_failed_) return -1;
     status_ = DEVICE_DISABLED;
     return 0;
 }
 
-void RdmaContext::cleanupResources() {
+bool RdmaContext::cleanupResources() {
+    if (!retryWarmupCleanup()) return false;
     {
         std::lock_guard<std::mutex> lock(mr_set_mutex_);
-        for (auto& entry : mr_set_) {
-            int ret = verbs_.ibv_dereg_mr(entry);
-            if (ret) PLOG(ERROR) << "ibv_dereg_mr";
+        for (auto it = mr_set_.begin(); it != mr_set_.end();) {
+            if (verbs_.ibv_dereg_mr(*it)) {
+                PLOG(ERROR) << "ibv_dereg_mr";
+                ++it;
+            } else {
+                dmabuf_mr_set_.erase(*it);
+                it = mr_set_.erase(it);
+            }
         }
-        mr_set_.clear();
-        dmabuf_mr_set_.clear();
+        if (!mr_set_.empty()) return false;
     }
     for (auto& entry : cq_list_) {
         delete entry;
@@ -508,6 +520,7 @@ void RdmaContext::cleanupResources() {
             PLOG(ERROR) << "ibv_close_device";
         native_context_ = nullptr;
     }
+    return true;
 }
 
 int RdmaContext::pause() {
@@ -671,7 +684,21 @@ RdmaContext::MemReg RdmaContext::registerMemReg(
     return entry;
 }
 
-int RdmaContext::warmupMrRegistration(void* addr, size_t length) {
+bool RdmaContext::retryWarmupCleanup() {
+    std::lock_guard<std::mutex> guard(mr_set_mutex_);
+    for (auto it = pending_warmup_.begin(); it != pending_warmup_.end();) {
+        if (verbs_.ibv_dereg_mr(it->first)) {
+            ++it;
+        } else {
+            if (it->second) it->second();
+            it = pending_warmup_.erase(it);
+        }
+    }
+    return pending_warmup_.empty();
+}
+
+int RdmaContext::warmupMrRegistration(
+    void* addr, size_t length, const Transport::RetainWarmupRange& retain) {
     if (status_ == DEVICE_DISABLED || status_ == DEVICE_UNINIT) {
         LOG(FATAL) << "RDMA context " << name() << " not constructed";
         return -1;
@@ -688,9 +715,12 @@ int RdmaContext::warmupMrRegistration(void* addr, size_t length) {
 
     int deregister_rc = verbs_.ibv_dereg_mr(entry);
     if (deregister_rc != 0) {
-        LOG(WARNING) << "Failed to deregister warm-up MR (rc=" << deregister_rc
-                     << "), may cause resource leak";
-        return -1;
+        std::lock_guard<std::mutex> guard(mr_set_mutex_);
+        pending_warmup_.emplace(
+            entry, retain ? retain() : Transport::ReleaseWarmupRange{});
+        LOG(WARNING) << "Retained warm-up MR after deregistration failed (rc="
+                     << deregister_rc << ")";
+        return kMrWarmupCleanupFailed;
     }
     return 0;
 }
@@ -705,20 +735,15 @@ int RdmaContext::unregisterMemReg(MemReg id) {
     // reading entry->addr/entry->length afterwards is a use-after-free.
     void* region_addr = entry->addr;
     size_t region_length = entry->length;
-    mr_set_mutex_.lock();
-    mr_set_.erase(entry);
-    const bool is_dmabuf = dmabuf_mr_set_.erase(entry) != 0;
-    mr_set_mutex_.unlock();
-
+    std::lock_guard<std::mutex> lock(mr_set_mutex_);
     if (verbs_.ibv_dereg_mr(entry)) {
         const void* end = static_cast<const char*>(region_addr) + region_length;
         LOG(ERROR) << "Failed to unregister memory from " << region_addr
                    << " to " << end << " in RDMA device " << device_name_;
         return -1;
     }
-    // dma-buf MRs pin no host pages: rdma-core stores the dma-buf offset in
-    // `addr`, not a host VMA, so there is no fork state to restore.
-    if (is_dmabuf) return 0;
+    mr_set_.erase(entry);
+    dmabuf_mr_set_.erase(entry);
     // No MADV_DOFORK here (reverted #3660): ibv_dereg_mr() already restores the
     // fork state of a plain host MR through ibv_dofork_range(), and the extra
     // call only failed with EINVAL/ENOMEM on dma-buf and device ranges.

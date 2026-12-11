@@ -452,8 +452,7 @@ Status FabricContext::registerMemory(void* addr, size_t length, int cuda_device,
         rc = fi_mr_bind(mr, &ep_->fid, 0);
         if (!rc) rc = fi_mr_enable(mr);
         if (rc) {
-            fi_close(&mr->fid);
-            mr = nullptr;
+            if (deregisterMemory(mr).ok()) mr = nullptr;
             return Status::RdmaError("fi_mr_bind/enable on " + name_ + ": " +
                                      fiError(rc) + LOC_MARK);
         }
@@ -463,12 +462,13 @@ Status FabricContext::registerMemory(void* addr, size_t length, int cuda_device,
     return Status::OK();
 }
 
-void FabricContext::deregisterMemory(struct fid_mr* mr) {
-    if (!mr) return;
+Status FabricContext::deregisterMemory(struct fid_mr* mr) {
+    if (!mr) return Status::OK();
     int rc = fi_close(&mr->fid);
     if (rc)
-        LOG(WARNING) << "Fabric MR close on " << name_
-                     << " failed: " << fiError(rc);
+        return Status::RdmaError("Fabric MR close on " + name_ +
+                                 " failed: " + fiError(rc) + LOC_MARK);
+    return Status::OK();
 }
 
 Status FabricContext::resolvePeer(const std::string& address, fi_addr_t& peer) {

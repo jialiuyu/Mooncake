@@ -38,10 +38,35 @@
 #include "tent/common/config.h"
 #include "tent/common/types.h"
 #include "tent/transfer_engine.h"
+#include "tent/transport/fabric/fabric_transport.h"
 
 namespace mooncake {
 namespace tent {
 namespace {
+
+TEST(FabricLocalBufferTest, FailedNativeCloseKeepsOnlyUnretiredMrsForRetry) {
+    fi_ops ops{};
+    ops.close = [](fid* mr) -> int {
+        auto* calls = static_cast<int*>(mr->context);
+        return (*calls)++ == 0 ? -FI_EBUSY : 0;
+    };
+    int ready_calls = 1;
+    int busy_calls = 0;
+    fid_mr ready{}, busy{};
+    ready.fid.ops = busy.fid.ops = &ops;
+    ready.fid.context = &ready_calls;
+    busy.fid.context = &busy_calls;
+    FabricContext context;
+    FabricLocalBuffer buffer;
+    buffer.contexts = {&context, &context};
+    buffer.chunks.emplace_back().mr = {&ready, &busy};
+    EXPECT_FALSE(buffer.release().ok());
+    EXPECT_EQ(buffer.chunks.front().mr[0], nullptr);
+    EXPECT_EQ(buffer.chunks.front().mr[1], &busy);
+    EXPECT_TRUE(buffer.release().ok());
+    EXPECT_EQ(ready_calls, 2);
+    EXPECT_EQ(busy_calls, 2);
+}
 
 constexpr size_t kBufferLength = 64 * 1024 * 1024;
 

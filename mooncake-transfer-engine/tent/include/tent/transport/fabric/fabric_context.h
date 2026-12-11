@@ -174,7 +174,7 @@ class FabricContext {
     // cuda_device is the CUDA ordinal owning addr, or -1 for host memory.
     Status registerMemory(void* addr, size_t length, int cuda_device,
                           struct fid_mr*& mr, void*& desc, uint64_t& key);
-    void deregisterMemory(struct fid_mr* mr);
+    Status deregisterMemory(struct fid_mr* mr);
 
     // Inserts a peer's fi_getname() blob into the AV once and caches it.
     Status resolvePeer(const std::string& address, fi_addr_t& peer);

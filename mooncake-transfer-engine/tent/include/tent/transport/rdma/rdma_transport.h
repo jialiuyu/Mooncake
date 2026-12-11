@@ -94,7 +94,13 @@ class RdmaTransport : public Transport {
 
     virtual Status removeMemoryBuffer(BufferDesc& desc);
 
+    bool tracksLocalBuffer(const BufferDesc& desc) const override {
+        return local_buffer_manager_.hasBuffer(desc);
+    }
+
     bool warmupMemory(void* addr, size_t length) override;
+    Status warmupMemoryChecked(void* addr, size_t length, bool& pinned,
+                               const RetainWarmupRange& retain) override;
 
     virtual const char* getName() const { return "rdma"; }
 
@@ -159,8 +165,10 @@ class RdmaTransport : public Transport {
     std::string rdma_server_name_;
     std::shared_ptr<Topology> local_topology_;
     std::shared_ptr<ControlService> metadata_;
-    LocalBufferManager local_buffer_manager_;
+    // Buffer cleanup may still need the context when native deregistration
+    // failed during uninstall. Destroy the manager before its contexts.
     RdmaContextSet context_set_;
+    LocalBufferManager local_buffer_manager_;
     std::unordered_map<std::string, int> context_name_lookup_;
     std::unique_ptr<Workers> workers_;
     std::shared_ptr<RdmaParams> params_;

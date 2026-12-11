@@ -91,14 +91,19 @@ uint64_t detectPageSize(uint64_t addr) {
 
 }  // namespace
 
-void FabricLocalBuffer::release() {
-    if (released.exchange(true)) return;
+Status FabricLocalBuffer::release() {
+    Status first;
     for (auto& chunk : chunks) {
         for (size_t i = 0; i < chunk.mr.size(); ++i) {
-            if (chunk.mr[i]) contexts[i]->deregisterMemory(chunk.mr[i]);
-            chunk.mr[i] = nullptr;
+            if (!chunk.mr[i]) continue;
+            auto status = contexts[i]->deregisterMemory(chunk.mr[i]);
+            if (status.ok())
+                chunk.mr[i] = nullptr;
+            else if (first.ok())
+                first = status;
         }
     }
+    return first;
 }
 
 FabricTransport::FabricTransport() {}
@@ -235,17 +240,20 @@ Status FabricTransport::openContexts() {
     return Status::OK();
 }
 
-void FabricTransport::closeContexts() {
+Status FabricTransport::closeContexts() {
     // Workers must be gone before MRs are closed, and MRs before domains.
     for (auto& context : contexts_) context->stop();
     {
         std::unique_lock<std::shared_mutex> guard(buffers_mutex_);
-        for (auto& entry : buffers_) entry.second->release();
-        buffers_.clear();
-        for (auto& weak : retired_) {
-            if (auto buffer = weak.lock()) buffer->release();
+        for (auto it = buffers_.begin(); it != buffers_.end();) {
+            if (it->second->registering ||
+                it->second->active.load(std::memory_order_acquire))
+                return Status::TooManyRequests(
+                    "Fabric buffer still in use" LOC_MARK);
+            it->second->retiring = true;
+            CHECK_STATUS(it->second->release());
+            it = buffers_.erase(it);
         }
-        retired_.clear();
     }
     {
         std::lock_guard<std::mutex> guard(peers_mutex_);
@@ -253,6 +261,7 @@ void FabricTransport::closeContexts() {
     }
     for (auto& context : contexts_) context->close();
     contexts_.clear();
+    return Status::OK();
 }
 
 Status FabricTransport::publishPeerAttr() {
@@ -297,7 +306,7 @@ Status FabricTransport::uninstall() {
     Status status = unpublishPeerAttr();
     if (!status.ok())
         LOG(WARNING) << "Fabric metadata cleanup failed: " << status.ToString();
-    closeContexts();
+    CHECK_STATUS(closeContexts());
     metadata_.reset();
     profile_ = nullptr;
     installed_ = false;
@@ -355,6 +364,8 @@ std::shared_ptr<FabricLocalBuffer> FabricTransport::findLocalBuffer(
     const auto& buffer = it->second;
     if (addr + length < addr || addr + length > buffer->addr + buffer->length)
         return nullptr;
+    if (buffer->registering || buffer->retiring) return nullptr;
+    buffer->active.fetch_add(1, std::memory_order_acq_rel);
     return buffer;
 }
 
@@ -478,6 +489,8 @@ Status FabricTransport::planRequest(const Request& request, FabricTask* task,
         return Status::AddressNotRegistered(
             "Fabric source buffer is not registered" LOC_MARK);
     }
+    task->local_buffer = local;
+    task->local_active = &local->active;
     Target target;
     CHECK_STATUS(resolveTarget(request, target));
 
@@ -489,8 +502,6 @@ Status FabricTransport::planRequest(const Request& request, FabricTask* task,
             "Fabric request is outside the registered chunks" LOC_MARK);
     }
 
-    task->local_buffer = local;
-    task->local_active = &local->active;
     for (const auto& span : spans) {
         const auto& lchunk = local->chunks[span.local_chunk];
         const auto& rchunk = target.buffer->attr.chunks[span.remote_chunk];
@@ -552,7 +563,11 @@ Status FabricTransport::submitTransferTasks(
     auto rollback = [&]() {
         for (auto& list : ops)
             for (auto* op : list) freeFabricOp(op);
-        for (auto* task : tasks) task->unref();
+        for (auto* task : tasks) {
+            if (task->local_active)
+                task->local_active->fetch_sub(1, std::memory_order_acq_rel);
+            task->unref();
+        }
     };
     for (const auto& request : request_list) {
         FabricTask* task = allocateFabricTask();
@@ -587,7 +602,6 @@ Status FabricTransport::submitTransferTasks(
         } else {
             task->pending.store(count, std::memory_order_relaxed);
             task->refs.fetch_add(count, std::memory_order_relaxed);
-            task->local_active->fetch_add(1, std::memory_order_acq_rel);
         }
         fabric_batch->task_list.push_back(task);
     }
@@ -638,9 +652,6 @@ Status FabricTransport::registerBuffer(
                   << " chunks of <= " << chunk_limit << " bytes";
     }
 
-    buffer = std::make_shared<FabricLocalBuffer>();
-    buffer->addr = addr;
-    buffer->length = length;
     buffer->ranges = ranges;
     for (auto& context : contexts_) buffer->contexts.push_back(context.get());
     struct Job {
@@ -685,8 +696,6 @@ Status FabricTransport::registerBuffer(
     }
     for (auto& result : results) {
         if (!result.ok()) {
-            buffer->release();
-            buffer.reset();
             return result;
         }
     }
@@ -759,35 +768,38 @@ Status FabricTransport::addMemoryBuffer(BufferDesc& desc,
         return Status::OK();
     }
 
+    // Reserve the slot while constructing its MRs, including any partially
+    // registered chunks that require a subsequent removal.
+    std::unique_lock<std::shared_mutex> guard(buffers_mutex_);
+    auto it = buffers_.find(desc.addr);
     std::shared_ptr<FabricLocalBuffer> buffer;
-    {
-        std::shared_lock<std::shared_mutex> guard(buffers_mutex_);
-        auto it = buffers_.find(desc.addr);
-        if (it != buffers_.end()) {
-            if (it->second->length != desc.length) {
-                return Status::InvalidArgument(
-                    "Fabric buffer address already registered with a "
-                    "different length" LOC_MARK);
-            }
-            buffer = it->second;
-        }
-    }
-    if (!buffer) {
-        CHECK_STATUS(
-            registerBuffer(desc.addr, desc.length, cuda_device, buffer));
-        for (auto& chunk : buffer->chunks) {
-            chunk.post_nics =
-                nearNics(chunk.nics, desc.addr, desc.location, cuda_device);
-        }
-        std::unique_lock<std::shared_mutex> guard(buffers_mutex_);
-        auto& slot = buffers_[desc.addr];
-        if (slot && slot->length != desc.length) {
+    if (it != buffers_.end()) {
+        buffer = it->second;
+        if (buffer->length != desc.length || buffer->registering ||
+            buffer->retiring)
             return Status::InvalidArgument(
-                "Fabric buffer address already registered with a "
-                "different length" LOC_MARK);
+                "Fabric address already registered or retiring" LOC_MARK);
+    } else {
+        buffer = std::make_shared<FabricLocalBuffer>();
+        buffer->addr = desc.addr;
+        buffer->length = desc.length;
+        buffer->registering = true;
+        buffers_.emplace(desc.addr, buffer);
+        guard.unlock();
+        auto status =
+            registerBuffer(desc.addr, desc.length, cuda_device, buffer);
+        if (status.ok()) {
+            for (auto& chunk : buffer->chunks)
+                chunk.post_nics =
+                    nearNics(chunk.nics, desc.addr, desc.location, cuda_device);
         }
-        if (slot) retired_.push_back(slot);
-        slot = buffer;
+        guard.lock();
+        buffer->registering = false;
+        if (!status.ok()) {
+            buffer->retiring = true;
+            if (buffer->release().ok()) buffers_.erase(desc.addr);
+            return status;
+        }
     }
     if (options.perm == kLocalReadWrite) return Status::OK();
 
@@ -824,44 +836,36 @@ Status FabricTransport::addMemoryBuffer(std::vector<BufferDesc>& desc_list,
 }
 
 Status FabricTransport::removeMemoryBuffer(BufferDesc& desc) {
-    std::shared_ptr<FabricLocalBuffer> buffer;
-    {
-        std::unique_lock<std::shared_mutex> guard(buffers_mutex_);
-        auto it = buffers_.find(desc.addr);
-        if (it == buffers_.end()) return Status::OK();
-        if (it->second->length != desc.length) {
-            return Status::InvalidArgument(
-                "Fabric buffer address registered with a different "
-                "length" LOC_MARK);
-        }
-        buffer = std::move(it->second);
-        buffers_.erase(it);
-        // In-flight tasks may still hold the buffer; its MRs close when the
-        // last one finishes, or at uninstall.
-        retired_.erase(
-            std::remove_if(retired_.begin(), retired_.end(),
-                           [](const std::weak_ptr<FabricLocalBuffer>& weak) {
-                               return weak.expired();
-                           }),
-            retired_.end());
-        retired_.push_back(buffer);
-    }
+    std::unique_lock<std::shared_mutex> guard(buffers_mutex_);
+    auto it = buffers_.find(desc.addr);
+    if (it == buffers_.end()) return Status::OK();
+    auto buffer = it->second;
+    if (buffer->registering)
+        return Status::TooManyRequests(
+            "Fabric registration in progress" LOC_MARK);
+    if (buffer->length != desc.length)
+        return Status::InvalidArgument(
+            "Fabric buffer registered with a different length" LOC_MARK);
+    buffer->retiring = true;
     desc.transport_attrs.erase(TransportType::FABRIC);
     desc.transports.erase(
         std::remove(desc.transports.begin(), desc.transports.end(),
                     TransportType::FABRIC),
         desc.transports.end());
-    // The provider may still read or write the buffer for tasks that have
-    // not completed, so the caller must not reuse it before they do.
+    guard.unlock();
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(params_.quiesce_timeout_ms);
-    while (uint64_t active = buffer->active.load(std::memory_order_acquire)) {
-        if (std::chrono::steady_clock::now() >= deadline) {
-            return Status::InternalError("Fabric buffer unregistered with " +
-                                         std::to_string(active) +
-                                         " transfers still in flight" LOC_MARK);
-        }
+    while (buffer->active.load(std::memory_order_acquire)) {
+        if (std::chrono::steady_clock::now() >= deadline)
+            return Status::InternalError(
+                "Fabric buffer still has active transfers" LOC_MARK);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    guard.lock();
+    it = buffers_.find(desc.addr);
+    if (it != buffers_.end() && it->second == buffer) {
+        CHECK_STATUS(buffer->release());
+        buffers_.erase(it);
     }
     return Status::OK();
 }

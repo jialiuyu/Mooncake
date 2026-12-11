@@ -157,8 +157,17 @@ class FaultProxyTransport : public Transport {
         return real_->freeLocalMemory(addr, size);
     }
 
+    bool tracksLocalBuffer(const BufferDesc& desc) const override {
+        return real_->tracksLocalBuffer(desc);
+    }
+
     bool warmupMemory(void* addr, size_t length) override {
         return real_->warmupMemory(addr, length);
+    }
+
+    Status warmupMemoryChecked(void* addr, size_t length, bool& pinned,
+                               const RetainWarmupRange& retain) override {
+        return real_->warmupMemoryChecked(addr, length, pinned, retain);
     }
 
     // -- Notifications (pass-through) ----------------------------------------

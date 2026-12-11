@@ -49,12 +49,13 @@ struct FabricLocalBuffer {
     std::vector<Chunk> chunks;
     std::vector<FabricChunkRange> ranges;
     std::vector<FabricContext*> contexts;
-    std::atomic<bool> released{false};
+    bool registering = false;  // under FabricTransport::buffers_mutex_
+    bool retiring = false;     // under FabricTransport::buffers_mutex_
     // Tasks whose ops the provider may still be running on this buffer.
     std::atomic<uint64_t> active{0};
 
     ~FabricLocalBuffer() { release(); }
-    void release();
+    Status release();
 };
 
 struct FabricSubBatch : public Transport::SubBatch {
@@ -126,7 +127,7 @@ class FabricTransport : public Transport {
     };
 
     Status openContexts();
-    void closeContexts();
+    Status closeContexts();
     Status publishPeerAttr();
     Status unpublishPeerAttr();
 
@@ -164,7 +165,6 @@ class FabricTransport : public Transport {
 
     mutable std::shared_mutex buffers_mutex_;
     std::map<uint64_t, std::shared_ptr<FabricLocalBuffer>> buffers_;
-    std::vector<std::weak_ptr<FabricLocalBuffer>> retired_;
 
     std::mutex peers_mutex_;
     std::unordered_map<SegmentID, std::shared_ptr<PeerEntry>> peers_;

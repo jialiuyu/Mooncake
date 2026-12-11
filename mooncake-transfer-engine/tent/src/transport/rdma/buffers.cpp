@@ -39,13 +39,14 @@ static unsigned pickMrWarmupThreads(unsigned hwc) {
 }
 
 int warmupMrRegistrationParallel(RdmaContext* context, void* addr,
-                                 size_t length) {
+                                 size_t length,
+                                 const Transport::RetainWarmupRange& retain) {
     if (!context || length == 0) return 0;
     unsigned hwc = std::thread::hardware_concurrency();
     unsigned num_threads = pickMrWarmupThreads(hwc);
     if (num_threads == 0) return 0;
     if (num_threads == 1) {
-        return context->warmupMrRegistration(addr, length);
+        return context->warmupMrRegistration(addr, length, retain);
     }
     size_t chunk_size = (length + num_threads - 1) / num_threads;
 
@@ -58,17 +59,20 @@ int warmupMrRegistrationParallel(RdmaContext* context, void* addr,
         if (offset >= length) break;
         size_t block_len = std::min(chunk_size, length - offset);
         void* block_addr = static_cast<char*>(addr) + offset;
-        threads.emplace_back(
-            [context, thread_i, block_addr, block_len, &thread_results]() {
-                thread_results[thread_i] =
-                    context->warmupMrRegistration(block_addr, block_len);
-            });
+        threads.emplace_back([context, thread_i, block_addr, block_len,
+                              &thread_results, &retain]() {
+            thread_results[thread_i] =
+                context->warmupMrRegistration(block_addr, block_len, retain);
+        });
     }
 
     for (auto& thread : threads) {
         thread.join();
     }
 
+    if (std::find(thread_results.begin(), thread_results.end(),
+                  kMrWarmupCleanupFailed) != thread_results.end())
+        return kMrWarmupCleanupFailed;
     for (auto rc : thread_results) {
         if (rc != 0) return rc;
     }
@@ -102,6 +106,9 @@ Status LocalBufferManager::addBufferInternal(BufferDesc& desc,
                                              const MemoryOptions& options,
                                              bool force_sequential) {
     AddressRange range((void*)desc.addr, desc.length);
+    if (hasBuffer(desc))
+        return Status::InvalidArgument(
+            "RDMA buffer already registered or retiring" LOC_MARK);
     BufferEntryForRdma staging;
     assert(desc.rkey.empty());
     size_t context_count = 0;
@@ -156,12 +163,8 @@ Status LocalBufferManager::addBufferInternal(BufferDesc& desc,
                 (void*)desc.addr, range.length, access, &handle);
         }
     }
-    // The buffer is usable only if every enabled NIC registered it: slice
-    // dispatch may pick any of them. When one NIC refused, release the MRs
-    // the others did create before reporting the failure. Nothing else holds
-    // them -- the entry below is never written, so removeBuffer() could not
-    // find them -- and they would otherwise stay pinned for the life of the
-    // process, one more set per retry of the same registration.
+    // Every enabled NIC needs a key. Roll back a partial registration and
+    // retain any MR the provider could not close for removeBuffer() to retry.
     std::string failed_devices;
     for (size_t id = 0; id < context_list_.size(); ++id) {
         if (!context_list_[id] || mem_reg_list[id]) continue;
@@ -170,8 +173,15 @@ Status LocalBufferManager::addBufferInternal(BufferDesc& desc,
     }
     if (!failed_devices.empty()) {
         for (size_t id = 0; id < context_list_.size(); ++id) {
-            if (context_list_[id] && mem_reg_list[id])
-                context_list_[id]->unregisterMemReg(mem_reg_list[id]);
+            auto* context = context_list_[id];
+            if (context && mem_reg_list[id] &&
+                context->unregisterMemReg(mem_reg_list[id]) != 0)
+                staging.mem_reg_map[context] = mem_reg_list[id];
+        }
+        if (!staging.mem_reg_map.empty()) {
+            RWSpinlock::WriteGuard guard(lock_);
+            staging.retiring = true;
+            buffer_list_.emplace(range, std::move(staging));
         }
         return Status::RdmaError(
             "Unable to register buffer of local memory segment on " +
@@ -228,17 +238,35 @@ Status LocalBufferManager::addBuffer(std::vector<BufferDesc>& desc_list,
     return first_error;
 }
 
+bool LocalBufferManager::hasBuffer(const BufferDesc& desc) const {
+    RWSpinlock::ReadGuard guard(lock_);
+    return buffer_list_.count(AddressRange((void*)desc.addr, desc.length)) != 0;
+}
+
 Status LocalBufferManager::removeBuffer(BufferDesc& desc) {
     RWSpinlock::WriteGuard guard(lock_);
     AddressRange range((void*)desc.addr, desc.length);
     desc.lkey.clear();
     desc.rkey.clear();
+    desc.transports.erase(
+        std::remove(desc.transports.begin(), desc.transports.end(), RDMA),
+        desc.transports.end());
     auto iter = buffer_list_.find(range);
-    if (iter == buffer_list_.end()) return Status::OK();
-    for (auto& elem : iter->second.mem_reg_map) {
-        elem.first->unregisterMemReg(elem.second);
+    if (iter != buffer_list_.end()) {
+        auto& entry = iter->second;
+        entry.retiring = true;
+        for (auto it = entry.mem_reg_map.begin();
+             it != entry.mem_reg_map.end();) {
+            if (it->first->unregisterMemReg(it->second) == 0)
+                it = entry.mem_reg_map.erase(it);
+            else
+                ++it;
+        }
+        if (!entry.mem_reg_map.empty())
+            return Status::RdmaError(
+                "RDMA memory deregistration incomplete" LOC_MARK);
+        buffer_list_.erase(iter);
     }
-    buffer_list_.erase(iter);
     return Status::OK();
 }
 
@@ -263,7 +291,8 @@ Status LocalBufferManager::addDevice(RdmaContext* context) {
         auto& options = buffer.second.options;
         auto access =
             getAccessFlags(options.perm, context->isRelaxedOrderingEnabled());
-        if (buffer.second.mem_reg_map.count(context)) continue;
+        if (buffer.second.retiring || buffer.second.mem_reg_map.count(context))
+            continue;
         auto mem_reg =
             context->registerMemReg(range.addr, range.length, access);
         if (!mem_reg)
@@ -281,8 +310,10 @@ Status LocalBufferManager::removeDevice(RdmaContext* context, bool do_unreg) {
     if (iter == context_list_.end()) return Status::OK();
     for (auto& buffer : buffer_list_) {
         if (!buffer.second.mem_reg_map.count(context)) continue;
-        if (do_unreg)
-            context->unregisterMemReg(buffer.second.mem_reg_map[context]);
+        if (do_unreg &&
+            context->unregisterMemReg(buffer.second.mem_reg_map[context]) != 0)
+            return Status::RdmaError(
+                "RDMA device still holds a memory registration" LOC_MARK);
         buffer.second.mem_reg_map.erase(context);
     }
     *iter = nullptr;
@@ -291,11 +322,22 @@ Status LocalBufferManager::removeDevice(RdmaContext* context, bool do_unreg) {
 
 Status LocalBufferManager::clear() {
     RWSpinlock::WriteGuard guard(lock_);
-    for (auto& buffer : buffer_list_) {
-        for (auto& elem : buffer.second.mem_reg_map)
-            elem.first->unregisterMemReg(elem.second);
+    for (auto entry = buffer_list_.begin(); entry != buffer_list_.end();) {
+        auto& regs = entry->second.mem_reg_map;
+        for (auto it = regs.begin(); it != regs.end();) {
+            if (it->first->unregisterMemReg(it->second) == 0)
+                it = regs.erase(it);
+            else
+                ++it;
+        }
+        if (regs.empty())
+            entry = buffer_list_.erase(entry);
+        else
+            ++entry;
     }
-    buffer_list_.clear();
+    if (!buffer_list_.empty())
+        return Status::RdmaError(
+            "RDMA memory registrations still present" LOC_MARK);
     context_list_.clear();
     return Status::OK();
 }
